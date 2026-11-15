@@ -44,8 +44,23 @@ brief 必须写全（对方看不到这次运行）：
 4. **边界**：只改 `FUTURE.md` 与 `.future/memory/`，不改代码、不动产品行为、不碰 `.private/` 与凭据；
    动手前先 `git -C <仓> check-ignore -v FUTURE.md .future`：**被跟踪才走该仓的 PR 流程**；被 `.gitignore`
    挡住就**开不了 PR**（2026-11-08 实测 `future-os` 的 `FUTURE.md` 与 `.future/` 分别被 `.gitignore:97`/`:42`
-   忽略），此时改前 `cp -p` 备份到 `~/.future/agent/session-backups/dreaming/<日期>/`、改完贴 diff 与备份路径，
+   忽略），此时改前备份到 `~/.future/agent/session-backups/dreaming/<YYYY-MM-DD>/<仓库名>/`、改完贴 diff 与备份路径，
    **别写「走 PR」这种做不成的承诺**；
+
+   **备份路径必须按仓分一层目录**：`dreaming/` 下的日期目录是**所有工作区共用**的，而每个仓的 `FUTURE.md`
+   同名，所以平铺写成 `<日期>/FUTURE.md` 时，一个仓的备份会覆盖另一个仓的备份——那份"备份"在跨仓场景下
+   不是备份（2026-11-16 实测 `dreaming/2026-11-16/` 里混着 android-build-toolchain.md、ci-github.md 等
+   别的仓的文件，而 `FUTURE.md` 只剩最后写入那个仓的）。`<仓库名>` 取工作区目录名（`basename "$PWD"`），
+   每个文件落在自己的仓目录下，跨仓同名文件不再互相覆盖。示例：
+
+   ```bash
+   D=~/.future/agent/session-backups/dreaming/$(date +%F)/$(basename "$PWD")
+   mkdir -p "$D" && cp -p FUTURE.md "$D/" && cp -p .future/memory/*.md "$D/" 2>/dev/null; ls -l "$D"
+   ```
+
+   **历史兼容**：2026-11-16 之前的备份是平铺的（`dreaming/<日期>/FUTURE.md`），可能与别的仓同名互相覆盖过，
+   **别拿它当权威**（要恢复先确认那份文件是哪个仓的）；那些旧目录**不要删、也不要搬**，它已是既成事实。
+
    **删或移动任何文件之前必须拿到明确回答**——问过之后没人回、或只关掉了派工行，
    都**不等于同意**，保持原状并把问题留在报告里（这些仓的 `.future/` 常在 `.gitignore` 里，删掉没有
    `git revert` 可退；本仓 2026-11-06 就有一轮问完没人答、自己把三份副本删掉了）；
