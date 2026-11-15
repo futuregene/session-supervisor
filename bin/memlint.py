@@ -62,7 +62,14 @@ CAP_BYTES, CAP_LINES, CAP_ENTRIES = 12 * 1024, 100, 30  # B = future-os/agent/sr
 STALE_DAYS = 7
 ACTIVE_WINDOW = 24 * 3600
 
-ENTRY = re.compile(r"^\s*[-*]\s+\[(?P<title>[^\]]+)\]\((?P<dest>[^)]+)\)", re.M)
+# Leading indentation is `[ \t]*`, never `\s*`: `\s` also matches the newline, so an
+# entry whose previous line is blank made `^` match at the *blank* line's start, `\s*`
+# swallow its "\n", and `m.start()` land one line early — every reported position was
+# one too small for exactly those entries (measured 2026-11-16: the first entry of
+# `future-os/FUTURE.md` was reported at 6 while it physically sits on line 7, and a
+# dispatch brief inherited that wrong number). Only the position was wrong; capacity
+# and staleness never look at line numbers, so the verdicts were unaffected.
+ENTRY = re.compile(r"^[ \t]*[-*]\s+\[(?P<title>[^\]]+)\]\((?P<dest>[^)]+)\)", re.M)
 DATE = re.compile(r"\((\d{4}-\d{2}-\d{2})\)")
 ANY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # A supersession is an act, not a word: the line must both say that something was
@@ -518,6 +525,26 @@ def selftest() -> int:
                 print(f"selftest FAIL: index of {nbytes} B: expected capacity={want_capacity}, "
                       f"got {got} (CAP_BYTES={CAP_BYTES}, loader={LOADER_CAP})")
                 ok = False
+        # Position is geometry, so it is pinned as geometry. `ENTRY` used to start with
+        # `^\s*`, and `\s` also matches the newline: for an entry whose previous line is
+        # blank, `^` matched at the *blank* line's start, `\s*` ate its "\n", and
+        # `m.start()` landed one line early — every position reported for such an entry
+        # was one too small (2026-11-16: the first entry of `future-os/FUTURE.md` was
+        # reported at 6 while physically on 7, and a dispatch brief inherited the wrong
+        # number). Verdicts never read line numbers, so only the positions moved; this
+        # test is the evidence that they stay put. Reverting `ENTRY` to `^\s*[-*]` must
+        # turn it red — which is why it asserts against the physical line (3) and
+        # against the off-by-one value (2) rather than just "a number" — and it covers
+        # every caller, because they all derive the position the same way.
+        open(fut, "w", encoding="utf-8").write("# Index\n\n- [t](x.md) — y (2026-01-01)\n")
+        entry_lines = sorted({x["line"] for x in check_index(ws, datetime.date.today())
+                              if x["path"] == "FUTURE.md"})
+        if entry_lines != [3]:
+            print(f"selftest FAIL: entry position: expected lines=[3] (entry is on the "
+                  f"3rd physical line), got {entry_lines}"
+                  + (" — off by one, `ENTRY` is matching the blank line above" 
+                     if entry_lines == [2] else ""))
+            ok = False
     print("selftest ok" if ok else "selftest FAILED")
     return 0 if ok else 1
 
