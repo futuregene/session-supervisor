@@ -16,6 +16,7 @@
 | 项 | 机制 | 位置 |
 |---|---|---|
 | 扫描间隔 | 无模型调用的巡检循环 | `config.scan_interval_seconds`、`bin/watchd.sh` |
+| **`resync_gap_seconds` 必须明显大于扫描间隔** | 否则每轮都被判成"停机后第一轮"，`scan.py` 只放行 high（`failed_run`/`run_error`/`approval_pending`/`stalled`），`awaiting_user`/`new_session`/`external` 等全部静默丢弃。间隔 30 s 时 300 s 阈值有 10 倍余量；间隔调到 300 s 就必须同时抬阈值（现为 900 s） | `config.resync_gap_seconds`、`bin/scan.py` 的 `resync` 判定 |
 | 事件唤醒最小间隔 | 一个事件唤醒后，下一轮至少隔这么久 | `config.min_wake_gap_seconds` |
 | 唤醒上限 | 每小时/每天封顶，超出即 suppressed 并记日志 | `config.max_wakes_per_hour/day`、`bin/decide.py` |
 | high/medium 事件 | **新**事件（`has_new_pending`）立刻唤醒，只受最小间隔约束 | `bin/decide.py`、`NOTIFY_PRIORITY` |

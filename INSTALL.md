@@ -49,7 +49,7 @@ python3 bin/selfcheck.py            # 期望 checks=N failed=0
 | 键 | 装的时候怎么定 |
 |---|---|
 | `future_bin` | 一般写 `"future"`（按 PATH 找）；PATH 里没有就写绝对路径 |
-| `scan_interval_seconds` | 默认 30，`bin/watchd.sh` 启动时读它。别低于 15——每轮都要跑一次 `future session list` |
+| `scan_interval_seconds` | 默认 30，`bin/watchd.sh` 启动时读它。别低于 15——每轮都要跑一次 `future session list`。**调大时要同步抬 `resync_gap_seconds`**（见 `docs/throttle-and-budget.md`），否则每轮都会被判成停机恢复，只放行 high 事件 |
 | `exclude_cwd_prefix` | 已含 `${WATCH}`；**把用户不想被巡检的目录前缀加进来**（例如某个实验仓） |
 | `exclude_sessions` | 明确的会话 id 列表，默认空 |
 | `max_wakes_per_hour` / `max_wakes_per_day` | 默认 12 / 400。**[问用户]** 他愿不愿意为此花额度 |

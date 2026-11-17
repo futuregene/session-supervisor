@@ -25,7 +25,7 @@
   "max_status_checks_per_cycle": 8,
   "max_wakes_per_hour": 12,
   "max_wakes_per_day": 400,
-  "scan_interval_seconds": 30,
+  "scan_interval_seconds": 300,
   "relay_skip_goal_sessions": true,
   "scan_skip_goal_sessions": true,
   "max_messages_per_session_4h": 8,
@@ -39,7 +39,7 @@
   "approval_rescan_hours": 2,
   "fresh_window_hours": 24,
   "max_events_per_scan": 25,
-  "resync_gap_seconds": 300,
+  "resync_gap_seconds": 900,
   "fold_superseded_kinds": [
     "awaiting_user",
     "new_session",
