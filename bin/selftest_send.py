@@ -667,9 +667,10 @@ check("and creates nothing",
       [c for c in rec.calls if c[1][:2] == ["session", "new"]], [])
 os.unlink(strict_file)
 
-# --- the choice-card gate (user, 2026-11-16) -------------------------------------
-# A session that closed on a choice card is waiting for the user to pick an option.
-# Relaying into it answers their question by proxy or buries it, so send.py refuses.
+# --- the choice-card detector (signal, not a gate; user 2026-11-17) ---------------
+# A session that closed on a choice card used to be unrelayable. That rule is revoked:
+# whether to answer is now one judgement (product/direction → the user; anything else →
+# answer in the session), so the detector stays and the block must not come back.
 check("a real card is recognised",
       send.has_choice_card("Done.\n\n```futureos-choice\ntitle: 选哪个？\n"
                            "option: a | 甲\noption: b | 乙\n```\n"), True)
@@ -685,16 +686,18 @@ check("empty text is not a card", send.has_choice_card(""), False)
 check("the fence must start the block",
       send.has_choice_card("```ts\n// futureos-choice\n```"), False)
 
-# A pure detector can be fed text; the gate must also be wired into main() on the
-# refusal path, or the detector is a comment with tests.
+# A pure detector can be fed text; the gate must be wired into main() before the
+# target's cwd is resolved, or the detector is a comment with tests.
 _send_src = open(os.path.join(ROOT, "bin", "send.py"), encoding="utf-8").read()
-check("send.py gates on choice_pending", "choice_pending(sid)" in _send_src, True)
-check("and refuses with its own exit code", "EXIT_CHOICE = 7" in _send_src, True)
 _main_at = _send_src.index("def main(argv):")
-check("the gate runs in main() before the target's cwd is resolved",
-      _send_src.index("choice_pending(sid)", _main_at)
-      < _send_src.index("cwd, why = resolve_cwd(sid)", _main_at),
-      True)
+check("send.py no longer refuses a session parked on a choice card",
+      "return EXIT_CHOICE" in _send_src, False)
+check("and reads no choice state during a send",
+      "choice_pending(sid)" in _send_src[_main_at:], False)
+check("the detector is still there to classify with",
+      "def choice_pending(sid):" in _send_src, True)
+check("and the old code is not handed out for something else",
+      "EXIT_CHOICE = 7" in _send_src, True)
 
 if FAILED:
     print("selftest_send: FAILED")

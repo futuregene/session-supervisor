@@ -19,10 +19,13 @@ nothing to change or execute, the record belongs in journal/reports, not in the
 target's context — a send there starts a run and spends the user's credits to tell
 an agent to do nothing (see `quiet_intent()`; user, 2026-10-16).
 
-Neither is anything relayed into a session whose last turn ended on a choice card
-(see `choice_pending()`; user, 2026-11-16): that session is waiting for the user to
-pick an option, and a relay either answers it by proxy or pushes the question out of
-the way. Refused with exit 7.
+A session whose last turn ended on a choice card **is relayable** (user, 2026-11-17,
+revoking the 2026-11-16 rule). That gate refused every card on the grounds that the
+choice was the user's; it is now one judgement instead of one prohibition: a product
+or direction decision still belongs to the user (`reports/needs-you.md`), while an
+implementation choice — which of two fixes, which order, whether to also do the small
+thing — may be answered here like any other question. `has_choice_card()` stays, as
+the signal that tells an operator the target is parked on a question, not as a block.
 
 `--force` overrides all of these, for a genuine stop order/correction.
 
@@ -392,7 +395,9 @@ ACTION_WRITE = "act"
 #: "this event may not write" from "the target is busy" or "there is no cwd".
 EXIT_ACTION = 6
 
-#: Refusal because the target ended its turn on a choice card the user must answer.
+#: Reserved and no longer returned. The choice-card gate was removed on 2026-11-17
+#: (see `choice_pending()`); 7 stays defined so an operator reading an old log can
+#: still tell what a refusal was, and so nothing reuses it for a different meaning.
 EXIT_CHOICE = 7
 
 # A choice card is a fenced block whose info string is `futureos-choice` (the same
@@ -411,19 +416,25 @@ def has_choice_card(text):
 def choice_pending(sid):
     """`True` when the target's last assistant turn ended on a choice card.
 
-    The user's rule (2026-11-16): a session that closes with a single- or
-    multi-select question is waiting for *them*. Relaying into it either answers on
-    their behalf or buries the question under an unrelated instruction, and either
-    way the choice they were going to make is gone. So the relay is refused, and the
-    finding (if there is one) belongs in `journal/`/`reports/`, or in
-    `reports/needs-you.md` when the user has to decide.
+    **This is a signal, not a block** (user, 2026-11-17). It used to gate every
+    relay with exit 7; that rule is revoked. A target parked on a card is one whose
+    next step is a question, and what to do about it is a judgement:
+
+    * a **product or direction** decision — what the feature should be, which way to
+      take the design, what to publish — belongs to the user, so it goes to
+      `reports/needs-you.md` and is not answered here;
+    * anything else — an implementation choice, an order of work, whether to also fix
+      the small adjacent thing, a question whose answer the repo already settles —
+      may be answered in the session exactly like any other question.
+
+    Kept because the classification needs it: a caller that wants to decide *whether*
+    to intervene should ask this first, then read the card's title and options.
 
     Why the fence and not "does it contain the word": every card is emitted as that
     fence, so a fence is positive evidence, while prose about cards is not. Why
-    `False` when the transcript cannot be read: same rule as `read_state()` — an
-    unreadable state must not silently pass for "idle". Here "unknown" also must not
-    pass for "blocked", because the consequence would be silently losing every relay
-    while the agent restarts.
+    `False` when the transcript cannot be read: an unreadable state must not pass for
+    "no question here" — but it also must not block, which is why the fallback is a
+    plain `False` on an inconclusive read rather than an error.
     """
     rc, out, _ = run(["session", "transcript", "--session", sid, "--runs", "--json"])
     if rc != 0:
@@ -978,20 +989,11 @@ def main(argv):
               "target is already acting and must be interrupted.")
         return 5
 
-    # Then the choice-card gate. A target whose last turn ended on a choice card is
-    # waiting for the user to pick one option (user, 2026-11-16). Relaying into it
-    # would answer that card by proxy or push it out of the way, so the answer the
-    # user was about to give never happens. Nothing is lost by staying out: the
-    # question sits in the session the user opened, and anything the supervisor
-    # learned belongs in journal/reports (or reports/needs-you.md when it needs them).
-    if "--force" not in argv and choice_pending(sid):
-        print(f"refused: {sid} ended its last turn on a choice card, which is the "
-              "user's to answer (their rule, 2026-11-16). Do not relay the option "
-              "for them and do not bury the question under another instruction: "
-              "record the finding in journal/ plus reports/decisions/, or add it to "
-              "reports/needs-you.md when the user has to decide. Pass --force only "
-              "for a real stop order.")
-        return EXIT_CHOICE
+    # The choice-card gate that stood here is gone (user, 2026-11-17): a target whose
+    # last turn ended on a choice card is no longer refused. Whether to answer it is
+    # one judgement, not one prohibition — a product/direction decision goes to
+    # reports/needs-you.md, anything else may be answered in the session. The
+    # detector (`choice_pending()`) stays for callers that want to classify first.
 
     rc, out, err = run(["session", "info", sid, "--json"])
     log = os.path.join(LOGDIR, f"send-{sid}-{time.strftime('%H%M%S')}.log")
