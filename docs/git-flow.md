@@ -9,11 +9,18 @@
 
 | 分支 | 是什么 | 谁往里写 |
 |---|---|---|
-| 默认分支（`main`） | **集成分支**。仓库里所有会话看到的"最新"就是它 | **只**通过 PR 合并写入（远端加分支保护） |
+| 默认分支（`main`） | **集成分支**。仓库里所有会话看到的"最新"就是它 | **只**通过 PR 合并写入（这是约定，不是服务端闸；见下条） |
 | `<type>/<name>` | 功能分支，如 `chore/publish`、`fix/scan-resync-log`；名字随便起，别用主干名 | 本次任务的 worktree |
 
-- **默认分支已加分支保护**（`enforce_admins=false`，以便本设施走 PR 流程）：
-  必须走 PR、required check = CI 的 job 名（本仓是 `selfcheck`）、禁止 force push。
+- **默认分支没有服务端分支保护**：私有仓 + 免费计划下 GitHub 直接拒绝——
+  `gh api repos/<owner>/<repo>/branches/main/protection` 与 `.../rulesets` 都返回
+  **403 "Upgrade to GitHub Pro or make this repository public"**。仓库设置里的
+  `allow_auto_merge` / `delete_branch_on_merge` 是合并方式开关，**不是闸**：没有 required check，
+  也没有任何机制禁止直推或强推。
+- **所以「闸」只有两条，且都由人执行**：① 合并前在 worktree 里跑 `bin/selfcheck.py`，必须
+  实际跑过且全绿；② 合并后立刻回核 `gh pr view <n> --json mergedAt` 与
+  `gh pr checks <n> --json name,state,completedAt`，红了就补修或 `git revert` 那个 squash。
+  **约定 ≠ 闸**：把「必须走 PR、CI 绿了才合」当机制写进记录，等于把"我记得"当成"有人拦"。
 - **绝不直接向主干提交或 push**（`bin/guard.py` 与 `bin/approvals.py` 的拒绝清单都会拦），
   要进去必须走 PR 合并。
 - **绝不 `--force` / `--force-with-lease`。**
@@ -57,26 +64,27 @@ git fetch origin && git merge --ff-only origin/main        # 在 worktree 里，
 
 
 
-## 3. 完成后：push 自己的工作分支 → 开 PR → 立刻开 auto merge
+## 3. 完成后：push 自己的工作分支 → 开 PR → 等检查**跑完**再合
 
 
 ```bash
 python3 bin/selfcheck.py                 # 本地检查必须实际跑过且全绿（AGENTS.md §4）
 git push -u origin <type>/<name>
 gh pr create --base main --fill
-gh pr merge <n> --squash --auto          # 每个 PR 都要开 auto merge，不留裸 PR
-gh pr checks <n> --watch --required      # 同步等检查，**不要** sleep 轮询
+gh pr checks <n> --json name,state,completedAt   # 等到每条 state=pass 且 completedAt 非空
+gh pr merge <n> --squash                 # §3.1 的判据满足后再合（没有闸，`--auto` 会一可合就合）
 ```
 
 - 合入目标永远是 `main`。
 - 仓库已开 `allow_auto_merge` + `delete_branch_on_merge`；合并方式只允许 **squash**
   （`allow_merge_commit` / `allow_rebase_merge` 已关）。
-- **`gh pr merge --auto` 在 checks 还"不存在"时会直接合掉**：首次开 PR 时 GitHub 对
-  required check 仍是 `UNKNOWN`，此时 `--auto` 会**立即执行**合并，等于没等 CI。
-  首次推送后先 `gh pr checks <n>` 确认 `selfcheck` 已经 `pass`，再开 auto merge
-  （或是等第一轮 CI 完成后 `gh pr merge <n> --squash`）。**首次 PR 必踩**：结果对了不等于流程对。
+- **`--auto` 在本仓不提供"等 CI"能力**（§0：没有 required check）：它只等 mergeable，可合就合，
+  检查还在跑也照合。要等就照上面那条自己判 `completedAt`，别把"开了 auto merge"当成闸。
+  **首次 PR 必踩**：结果对了不等于流程对。
+- **空输出不算通过**：`gh pr checks` 返回空或 `no checks reported on the … branch` 意味着这次 push
+  **没触发** CI，不是"没有问题"；先按下面那条 `close`/`reopen` 重新触发，再判 `completedAt`。
 - `auto merge` 有时**不自己触发**（checks 全绿、`mergeStateStatus=CLEAN`，但 PR 仍 OPEN、
-  `autoMergeRequest` 为空）：`--watch` 返回后若仍 OPEN，直接 `gh pr merge <n> --squash`。
+  `autoMergeRequest` 为空）：改用 `--auto` 的仓，`--watch` 返回后若仍 OPEN 就直接 `gh pr merge <n> --squash`。
 - **PR 与主干冲突时 auto merge 会静默卡住**：它"在等一个永远不会出现的 check"，而不会提示真正原因是冲突。
   **判别**：`gh pr view <n> --json state,mergeable,mergeStateStatus,autoMergeRequest`——`DIRTY` 就是冲突；
   处置是在最新主干上重建分支，别干等。所以新分支**先 push 再立刻开 PR**，别只推分支不开 PR
@@ -86,7 +94,7 @@ gh pr checks <n> --watch --required      # 同步等检查，**不要** sleep �
   而同一分钟内别人的 PR 都正常触发 → PR 停在 `mergeStateStatus=BLOCKED`（required check `selfcheck` 缺失）。
   **判别**：先按 `head_sha` 查 API 确认不是"跑过了但没关联"；确实是 0 再处理。
   **处置**：`gh pr close <n> && sleep 3 && gh pr reopen <n>`（重新触发 `pull_request` 事件），检查随即正常跑起来。
-  **红线**：`BLOCKED`／缺 required check 时**不要**合并——`enforce_admins=false` 让"能合"不等于"该合"。
+  **红线**：`BLOCKED`／缺 required check 时**不要**合并——没有服务端闸，"能合"不等于"该合"。
 
 
 
@@ -108,7 +116,7 @@ gh pr checks <n> --json name,state,completedAt    # 要求 state=pass 且 comple
 - **业务仓可能根本没有分支保护**：先查
   `gh api repos/<owner>/<repo>/branches/main/protection`（404 = 未保护）与
   `gh api repos/<owner>/<repo>/rulesets`（`[]` = 无规则集）。没有保护就意味着**没有任何机制会拦住抢跑**，
-  只能靠这一条自己卡；"能合并"绝不等于"该合并"（与 §3 末条 `enforce_admins=false` 同源）。
+  只能靠这一条自己卡；"能合并"绝不等于"该合并"（本仓自己也没有这道闸，§0）。
 - **代表用户给别的会话下指令时**，把这条判据原文写进指令里。只说"CI 绿了再合"，对方会用
   "我推完看了一眼是绿的"来替代 `completedAt`，等于没约束。
 - **squash 合并会掩盖分支历史里的问题**：分支上曾经提交过的凭据形状串、格式违规，

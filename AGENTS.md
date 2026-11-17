@@ -156,7 +156,8 @@ sha、把补丁留在主干**，于是**已合入的分支被整条报成待抢�
 
 - **合并结果要进记录**：push / PR / 合并之后，分支名、commit、PR 号与合并结果写进 `journal/` 与
   `reports/on-your-behalf.md`（**直接写，不进 git**）；`python3 bin/selfcheck.py` 与 PR CI 必须实际跑过并全绿
-  （分支模型、worktree、auto merge 的细节见 [docs/git-flow.md](docs/git-flow.md)）。
+  ——**本仓没有服务端闸**（无 required check），所以"合并前自己跑 + 合并后回核 CI"这两步不能省
+  （分支模型、worktree、合并判据见 [docs/git-flow.md](docs/git-flow.md) §0 与 §3.1）。
 - **任务提示词会两处漂移，而 `prompts/` 并不覆盖全部任务**：那里只有唤醒与简报那几份；巡检、PR 合并、
   复盘这类长提示词**只在任务库里有一份**，没有可 diff 的源文件。所以改之前先 `ls prompts/` 确认，
   不存在就用 `future task show <id> --prompt` 把**当前生效的那一份**导出来再改——**先导出、后修改**；
