@@ -39,7 +39,8 @@ class Stub:
 
     def __init__(self, pct=90.0, queries=1, streaming=False, compact_rc=0,
                  reset_supported=True, reset_rc=0, reset_all_rc=0,
-                 reset_probe_rc=0, agent_not_upgraded=False, busy=False):
+                 reset_probe_rc=0, agent_not_upgraded=False, busy=False,
+                 archive_rc=0, archive_err=None):
         self.pct = pct
         self.queries = queries
         self.streaming = streaming
@@ -50,6 +51,8 @@ class Stub:
         self.reset_probe_rc = reset_probe_rc
         self.agent_not_upgraded = agent_not_upgraded
         self.busy = busy
+        self.archive_rc = archive_rc
+        self.archive_err = archive_err
         self.calls = []
 
     def __call__(self, args, timeout=60):
@@ -62,6 +65,14 @@ class Stub:
             return self.compact_rc, "", ("boom" if self.compact_rc else "")
         if args[:2] == ["session", "new"]:
             return 0, json.dumps({"sessionId": "NEW-SESSION"}), ""
+        if args[:2] == ["session", "set"]:
+            return 0, "{}", ""
+        if args[:2] == ["session", "archive"]:
+            err = self.archive_err
+            if err is None:
+                err = ("Session OLD has no conversation in the desktop app, so there is "
+                       "nothing to archive") if self.archive_rc else ""
+            return self.archive_rc, "", err
         if args[:2] == ["session", "reset"]:
             if "--help" in args:
                 if self.reset_supported:
@@ -97,6 +108,26 @@ class Stub:
 
     def reset_all(self):
         return [c for c in self.resets() if "--all" in c]
+
+    def archives(self):
+        """The `session archive` calls — what actually leaves the sidebar."""
+        return [c for c in self.calls if c[:2] == ["session", "archive"]]
+
+    def renames(self):
+        """The `session set --title` calls — the label the Archived view shows."""
+        return [c for c in self.calls if c[:2] == ["session", "set"]]
+
+    def at(self, prefix):
+        """Index of the first call whose first two words are `prefix` (-1 if none).
+
+        Order matters for the roll: the archive is only meaningful *after* the
+        rename, because a roll that archived first and renamed second would leave
+        the shelf holding an untitled row.
+        """
+        for i, call in enumerate(self.calls):
+            if call[:2] == prefix:
+                return i
+        return -1
 
 
 def rig(pct=90.0, queries=1, streaming=False, compact_rc=0, marker=None,
@@ -336,6 +367,54 @@ check("it does not attempt to apply an unknown subcommand", stub.resets(), [])
 check("the new session is awaited", out.endswith("NEW-SESSION"), True)
 check("the journal says the binary has to be refreshed",
       "重新安装二进制" in open(mr.JOURNAL, encoding="utf-8").read(), True)
+
+print("a roll SHELVES the session it replaced (rename alone left it in the recent list)")
+# 2026-11-17: the roll renamed the old session to "会话总管 · 已归档 <stamp>" and
+# stopped there. The title said archived, the row's status stayed `active`, so the
+# desktop app's recent list kept showing retired supervisor conversations — four of
+# them by the time the user noticed (「最新列表，貌似没有把归档的会话去掉」). The
+# rename is the label the Archived view shows; `session archive` is what removes
+# the row. Removing that call must turn every check below red.
+stub = rig(pct=90.0, reset_supported=False)
+_rc, out = wake()
+check("it archived the session it replaced", len(stub.archives()), 1)
+check("the archive targets the OLD session, never the new one",
+      stub.archives()[0][2] if stub.archives() else None, "CUR")
+check("it still renames it (that is the label the shelf shows)",
+      len(stub.renames()), 1)
+check("the archive comes AFTER the rename",
+      stub.at(["session", "archive"]) > stub.at(["session", "set"]), True)
+check("the journal says the old session was archived",
+      "旧会话已归档" in open(mr.JOURNAL, encoding="utf-8").read(), True)
+check("and the roll still lands on the new session", out.endswith("NEW-SESSION"), True)
+check("with the new id written as the monitor",
+      open(mr.MONITOR_FILE, encoding="utf-8").read().strip(), "NEW-SESSION")
+
+print("a refused archive is recorded, not raised: the roll matters more")
+# The archive is the only step of a roll that writes the desktop app's database, so
+# it is also the step most likely to refuse (a session the app never imported, a
+# busy tree, no app store on this machine). By then the replacement exists, so
+# failing the roll over it would abandon a new session and keep the wedged one.
+stub = rig(pct=90.0, reset_supported=False, archive_rc=1)
+_rc, out = wake()
+check("the roll still lands on the new session", out.endswith("NEW-SESSION"), True)
+check("the monitor file moved on",
+      open(mr.MONITOR_FILE, encoding="utf-8").read().strip(), "NEW-SESSION")
+check("the session id file moved on too",
+      open(mr.SESSION_ID_FILE, encoding="utf-8").read().strip(), "NEW-SESSION")
+journal = open(mr.JOURNAL, encoding="utf-8").read()
+check("the journal names the failure and its rc", "旧会话归档失败 rc=1" in journal, True)
+check("and carries the CLI's own reason, not just a number",
+      "no conversation in the desktop app" in journal, True)
+check("the success wording is NOT used", "旧会话已归档" in journal, False)
+
+print("an archive that fails for another reason still does not block the roll")
+stub = rig(pct=90.0, reset_supported=False, archive_rc=2,
+           archive_err="refusing to archive while a conversation is still running")
+_rc, out = wake()
+check("the roll completed", out.endswith("NEW-SESSION"), True)
+check("the journal carries that reason", "still running" in
+      open(mr.JOURNAL, encoding="utf-8").read(), True)
 
 print("other triggers and safe states")
 stub = rig(pct=90.0, streaming=True)

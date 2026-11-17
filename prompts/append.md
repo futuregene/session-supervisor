@@ -10,7 +10,8 @@
    > 本会话**正常不再换新会话**：上下文超 `config.monitor_roll_context_percent`、已唤醒次数到顶、
    > 或上次唤醒卡死时，`bin/monitor_roll.py` 用 **`future session reset` 原地丢弃本会话历史**
    > （保留 id／名字／cwd／权限／两段 prompt）；只有**本机 `future`
-   > 还没有这个子命令**（要重新安装二进制）或重置失败时，才回退为另开一个新会话并把旧的改名归档。
+   > 还没有这个子命令**（要重新安装二进制）或重置失败时，才回退为另开一个新会话，把旧的改名**并归档**
+   > （`future session archive`；只改名那一行会留在侧栏「最近」里）。
    > 见 `docs/architecture.md`「触发①：原地重置历史，不换会话」。**持久记忆在磁盘**（`journal/` `reports/` `.future/memory/`）+ 仓库里的机制文档（`docs/` `POLICY.md`），都不在对话里。
 2. **读 triage** — `python3 bin/inbox.py list --brief --limit 20`。
    要某个事件的**全文**（含 `lastAssistantText`）再取：`python3 bin/inbox.py list --json --limit 5`。

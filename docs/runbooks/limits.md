@@ -11,7 +11,7 @@
 每次唤醒都把整轮（操作卡 + 事件小节 + 模型工具调用/结果）**追加到同一个会话**，所以它是 7×24 长跑
 里唯一会"爆"的东西。因此 `bin/monitor_roll.py`（由 `wake.sh` 每轮先问）按上下文百分比、
 唤醒次数与"上次唤醒卡死"三个条件触发：优先 `future session reset` **原地重置历史**，
-不可用时才另开新会话并归档旧的。安全约束：**monitor 正在 streaming 时绝不重置/轮换**（会弄丢活回合）、
+不可用时才另开新会话，把旧的改名归档（改名是标签，`future session archive` 才让它离开侧栏最近列表）。安全约束：**monitor 正在 streaming 时绝不重置/轮换**（会弄丢活回合）、
 新建失败则沿用旧 id、连续在途不重复轮换。细节见 [architecture.md](../architecture.md)。
 
 关键认识：**持久记忆在磁盘**（`journal/` `reports/` `.future/memory/`，都不进 git）与仓库里的机制文档

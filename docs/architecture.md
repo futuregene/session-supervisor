@@ -40,7 +40,7 @@ runbooks/supervisor-daemon.md）——只负责让下一行一直活着
 | `bin/approvals.py` | `auto` 批准待批权限（带拒绝清单与每小时上限）；每轮只问**可能变过的**会话（`max_approval_checks_per_cycle` 上限 + `approval_rescan_hours` 兜底），答案缓存在 `state/approval-cache.json` | `state/approvals.jsonl`、`reports/approvals.md` |
 | `bin/decide.py` | 节流后决定是否唤醒，并 spawn `wake.sh`；先把被取代的事件折叠掉（`inbox.fold_superseded`） | `state/turn_payload.json`、`state/wakes.jsonl` |
 | `bin/wake.sh` | 先问 `monitor_roll.py` 该唤醒哪个会话，再用 `future run` 跑一个回合 | `logs/wake-<ts>-<reason>.log` |
-| `bin/monitor_roll.py` | 会话过长时用 `future session reset` **原地重置本会话历史**（不换会话）；本机没有该子命令或重置失败时才另开新会话并归档旧的 | `state/monitor_session.txt`、`state/monitor_reset.json` |
+| `bin/monitor_roll.py` | 会话过长时用 `future session reset` **原地重置本会话历史**（不换会话）；本机没有该子命令或重置失败时才另开新会话，把旧的改名**并归档**（只改名不会离开侧栏） | `state/monitor_session.txt`、`state/monitor_reset.json` |
 | `bin/inbox.py` | 事件台账：`list --brief/--json`、`count`、`ack`、`ack-all`、`fold` | `inbox/pending.jsonl` → `handled.jsonl` |
 | `bin/lock.py` | 单飞锁：`acquire` / `release` / `status`（归属于"回合"，非 PID） | `state/agent.lock` |
 | `bin/guard.py` | 防打转：`check <id>` / `record <id> "<note>"` / `show`。**口径以回读 transcript 为准**（`observed_sends()`），`state/sent.jsonl` 只是自己记的、会漏 | `state/sent.jsonl`、`state/observed_sends.json`（180s 缓存） |
@@ -152,7 +152,9 @@ id／名字／cwd／模型／权限／两段 system prompt／侧栏位置**全�
 Agent 会先把**完整**的旧条目写一份无损备份（`~/.future/agent/session-backups/<id>-<ts>.json`）。
 
 `config.monitor_reset_in_place`（默认 true）控制这条路径；保留的尾部用户轮数
-`monitor_reset_keep_last`（默认 2）。只在下面几种情况下才回退为"另开一个会话并把旧的改名归档"：
+`monitor_reset_keep_last`（默认 2）。只在下面几种情况下才回退为"另开一个会话，把旧的改名**并归档**"
+（`future session set --title "… · 已归档 <时间>"` 只改标签，真正让它离开侧栏最近列表的是
+`future session archive <旧 id>`；两者都做，归档失败只记 `journal/` 与 `logs/monitor_roll.log`，不回退轮换）：
 
 - **本机 `future` 还没有这个子命令**（`future session reset --help` 非 0）——需要重新安装二进制；
 - **CLI 已是新版、但 agent 进程还是旧构建**（dry-run 返回 `unknown command: reset_session_history`）。

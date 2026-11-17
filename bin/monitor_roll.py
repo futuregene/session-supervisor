@@ -23,6 +23,17 @@ the wedged session of 2026-10-15/16, which is worse than a new id. The CLI and t
 agent upgrade separately, so the capability probe asks the **agent** too (a dry
 run): on 2026-10-16 17:10 the CLI was new while the agent was still the 16:30 build.
 
+**The fallback renames the old session AND shelves it (2026-11-17).** It used to
+only rename it to `会话总管 · 已归档 <stamp>` — the neighbouring comment said
+"archive", the code never called the command, and the title was mistaken for the
+state. The row therefore kept `status=active` and stayed in the desktop app's
+recent list, so four retired supervisor conversations were still listed under
+their "已归档" titles. Now the rename (the label the Archived view shows) is
+followed by `future session archive <old id>` (what actually removes the row),
+and a refusal — a session the app never imported, a busy tree, no app store on
+this machine — is recorded in the journal and the log instead of failing the
+roll, because the new session already exists by then.
+
 **Context percent alone is not a sufficient trigger (incident 2026-10-15).** That
 day the monitor died at **58.1% / 103 wakes**, before the 60% threshold: FutureOS
 never drops *user* originals when compacting but caps the compacted history at
@@ -714,8 +725,30 @@ def main(argv):
         return 0
 
     stamp = time.strftime("%Y-%m-%d %H:%M")
-    # Archive the old one so the sidebar does not show two "会话总管".
+    # Rename, THEN shelve. The title is the label the Archived view shows; the
+    # shelf is what actually takes the row out of the sidebar. Until 2026-11-17
+    # only the rename ran — the comment said "archive" and the code did not — so
+    # every roll left an **active** row titled "会话总管 · 已归档 …" in the desktop
+    # app's recent list. Four had piled up by 2026-11-17 (the user: 「最新列表，
+    # 貌似没有把归档的会话去掉」), each one a supervisor conversation the roll
+    # believed it had retired.
+    #
+    # The archive is best-effort by design, for the same reason `apply_manual` is:
+    # a replacement session already exists and the id file is about to move, so a
+    # refusal here (a session the desktop app never imported, a busy tree, no
+    # desktop store on this machine) must be recorded, not raised — the roll is
+    # the thing that keeps the supervisor appendable, and archiving only tidies
+    # the sidebar. It is also the one call a roll makes that touches the app's
+    # database, which is exactly the step that should not be able to wedge it.
     future(["session", "set", current, "--title", f"{monitor_name()} · 已归档 {stamp}"])
+    archive_rc, _archive_out, archive_err = future(["session", "archive", current])
+    if archive_rc == 0:
+        old_note = f"旧会话已归档（改名为「{monitor_name()} · 已归档 {stamp}」）"
+    else:
+        first_line = (archive_err.strip().splitlines() or [""])[0][:160]
+        old_note = (f"旧会话归档失败 rc={archive_rc}（{first_line}）；已改名为"
+                    f"「{monitor_name()} · 已归档 {stamp}」，仍需 "
+                    f"`future session archive {current}` 补一次，否则侧栏仍显示它")
 
     with open(MONITOR_FILE, "w", encoding="utf-8") as fh:
         fh.write(new_id + "\n")
@@ -727,11 +760,11 @@ def main(argv):
     apply_manual(new_id)
 
     line = (f"- {time.strftime('%H:%M')} **轮换总管会话**（{reason or '强制'}）："
-            f"旧 `{current}` → 新 `{new_id}`；旧会话改名为「会话总管 · 已归档 {stamp}」保留。"
+            f"旧 `{current}` → 新 `{new_id}`；{old_note}。"
             f"持久记忆在磁盘（journal/ reports/ .future/memory/）+ 仓库的 docs/，新会话按 turn.md 先读那些。\n")
     append_journal(line)
     log(f"rolled {current} (context {pct:.1f}%, wakes {queries}) "
-        f"reason={reason or 'forced'} -> {new_id}")
+        f"reason={reason or 'forced'} -> {new_id}; archived old rc={archive_rc}")
     print(new_id)
     return 0
 
