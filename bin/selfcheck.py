@@ -840,6 +840,55 @@ def check_store_consistency() -> tuple[bool, str]:
     return p.returncode == 0, (tail[-1] if tail else f"exit {p.returncode}")
 
 
+def check_doc_links() -> tuple[bool, str]:
+    """Every relative markdown link in a tracked framework doc must resolve.
+
+    Why: docs/ is the mechanism record — a dangling link sends the reader to a
+    dead end and nobody notices, because no checker looked at prose at all.
+    Measured 2026-11-18: adding a link to ../nope/missing.md left selfcheck at
+    38/0, i.e. the gate was green while the docs were broken.
+
+    Scope is deliberately narrow: relative links in tracked .md files only.
+    Skipped on purpose (they are *not* in git by design, so CI cannot see them):
+    .future/, .private/, state/, inbox/, journal/, reports/, logs/, and any
+    absolute, home-relative or wildcard target. http(s)://, mailto:, futureos:// and bare
+    "#anchor" links are out of scope.
+    """
+    skip_prefixes = (".future/", ".private/", "state/", "inbox/", "journal/", "reports/", "logs/")
+    listed = run(["git", "ls-files", "*.md"]).stdout.splitlines()
+    link_re = re.compile(r"]\((<[^>]*>|[^)\s]+)")
+    bad: list[str] = []
+    checked = 0
+    for rel in listed:
+        if not (rel.startswith("docs/") or rel.startswith("prompts/") or "/" not in rel):
+            continue
+        # docs/* resolve against their own directory; prompts/* and root files are
+        # instructions for an agent whose cwd is the repo root, so those resolve
+        # against ROOT (prompts/daily.md writes [docs/git-flow.md](docs/git-flow.md)).
+        base = "" if (rel.startswith("prompts/") or "/" not in rel) else os.path.dirname(rel)
+        try:
+            text = open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace").read()
+        except OSError as exc:
+            bad.append(f"{rel}: {exc}")
+            continue
+        for raw in link_re.findall(text):
+            target = raw.strip("<>").split("#", 1)[0].strip()
+            if not target or target.startswith(("http://", "https://", "mailto:", "futureos://", "#")):
+                continue
+            if "${" in target or target.startswith(("/", "~")) or "*" in target:
+                continue
+            norm = os.path.normpath(os.path.join(base, target))
+            if norm.startswith(".."):
+                bad.append(f"{rel} -> {target} (outside the repo)")
+                continue
+            if norm.startswith(skip_prefixes):
+                continue
+            checked += 1
+            if not os.path.exists(os.path.join(ROOT, norm)):
+                bad.append(f"{rel} -> {target}")
+    return (not bad), ("; ".join(bad[:4]) if bad else f"{checked} relative links resolve")
+
+
 CHECKS = [
     ("python syntax", check_python_syntax),
     ("imports complete", check_imports_complete),
@@ -879,6 +928,7 @@ CHECKS = [
     ("toolchain not hardcoded", check_toolchain_not_hardcoded),
     ("docs are framework-only", check_docs_are_framework_only),
     ("event logs parse", check_event_logs),
+    ("doc links resolve", check_doc_links),
 ]
 
 
