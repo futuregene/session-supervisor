@@ -207,26 +207,43 @@ def append(row, path=None):
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _row_key(row):
+    """A dispatch's identity in the append-only log: session + title + the ts it opened at.
+
+    The tombstone written by `close` is a copy of the row with `closed` flipped, so the
+    key matches across the pair. Keying on the session alone was the bug: one session can
+    hold several dispatches, and the newest one being closed used to hide the older ones
+    that were still open (measured 2026-11-19 on this deployment's own ledger —
+    `17f00176` had a live `144 标题写回` dispatch hidden behind a closed one, so `list`
+    reported `no open dispatches` while a row sat open for six hours).
+    """
+    return (row.get("session"), row.get("title"), row.get("ts"))
+
+
 def open_rows(path=None):
     path = path or PATH
-    """The last row per session whose state is open — a closed row hides it."""
-    latest = {}
-    for row in read(path):
-        sid = row.get("session")
-        if not sid:
+    rows = read(path)
+    closed = {_row_key(row) for row in rows if row.get("closed")}
+    seen, out = set(), []
+    for row in rows:
+        key = _row_key(row)
+        if not row.get("session") or row.get("closed") or key in closed or key in seen:
             continue
-        latest[sid] = row
-    return [row for row in latest.values() if not row.get("closed")]
+        seen.add(key)
+        out.append(row)
+    return out
 
 
 def closed_rows(path=None):
     path = path or PATH
-    latest = {}
+    seen, out = set(), []
     for row in read(path):
-        sid = row.get("session")
-        if sid:
-            latest[sid] = row
-    return [row for row in latest.values() if row.get("closed")]
+        key = _row_key(row)
+        if not row.get("session") or not row.get("closed") or key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    return out
 
 
 def spec_of(spec):
@@ -372,12 +389,27 @@ def add(session, title, accept, repo="", note="", path=None, close_when=None):
     return row
 
 
-def close(session, why="", path=None):
+def close(session, why="", path=None, title=None):
     path = path or PATH
-    rows = {row["session"]: row for row in open_rows(path)}
-    row = rows.get(session)
-    if row is None:
+    """Close one dispatch of `session` — the newest still-open one, or the one titled `title`.
+
+    One session can hold several dispatches (`add` is called again when a new piece of
+    work is handed to a session that already had one). `title` is how the caller says
+    which; without it the newest open row goes, and the others are named on stderr so a
+    close is never silently ambiguous.
+    """
+    candidates = [row for row in open_rows(path) if row.get("session") == session]
+    if title is not None:
+        candidates = [row for row in candidates if (row.get("title") or "") == title]
+    if not candidates:
         return None
+    candidates.sort(key=lambda row: row.get("ts") or "")
+    row = candidates[-1]
+    if title is None and len(candidates) > 1:
+        others = "; ".join(f"{r.get('title') or '(无标题)'} @ {r.get('ts')}"
+                           for r in candidates[:-1])
+        print(f"note: {session} had {len(candidates)} open dispatches; closed the newest "
+              f"({row.get('title') or '(无标题)'}). Still open: {others}", file=sys.stderr)
     tomb = dict(row)
     tomb.update({"closed": True, "closed_why": why or "", "closed_at": stamp()})
     append(tomb, path)
@@ -394,27 +426,28 @@ def age_hours(row, at=None):
 
 def prune(days=14, path=None):
     path = path or PATH
-    """Drop sessions whose dispatch closed longer than `days` ago.
+    """Drop sessions whose dispatches are all closed and closed longer than `days` ago.
 
-    **All** rows of such a session go, not just the tombstone. `open_rows` reads the
-    last row per session, so deleting a tombstone while keeping the row it hid would
-    resurrect a finished dispatch as open — measured while building this tool: the
-    card showed 「测试派工 · 0.0h」 again right after `prune --days 0`. A finished
-    session's history is what the log keeps until it is pruned; after that it is one
-    unit, not two.
+    **All** rows of such a session go, not just the tombstones: a session is one unit of
+    history, and a row left behind without its tombstone would come back as open. A
+    session with **any** still-open row is never pruned — that guard is separate from the
+    tombstone pairing above, because pruning reads the ledger to decide what is finished
+    and must not treat "the newest row is closed" as "the session is done".
     """
     cutoff = now() - datetime.timedelta(days=days)
     rows = read(path)
-    last = {}
+    closed_keys = {_row_key(row) for row in rows if row.get("closed")}
+    by_session = {}
     for row in rows:
         if row.get("session"):
-            last[row["session"]] = row
+            by_session.setdefault(row["session"], []).append(row)
     finished = set()
-    for session, row in last.items():
-        if not row.get("closed"):
+    for session, group in by_session.items():
+        if any(not row.get("closed") and _row_key(row) not in closed_keys for row in group):
             continue
+        newest = max((row.get("closed_at") or row.get("ts") or "") for row in group)
         try:
-            if datetime.datetime.fromisoformat(row.get("closed_at") or row.get("ts")) < cutoff:
+            if datetime.datetime.fromisoformat(newest) < cutoff:
                 finished.add(session)
         except (TypeError, ValueError):
             continue
@@ -496,6 +529,9 @@ def main(argv):
     p_close = sub.add_parser("close", help="close one dispatch")
     p_close.add_argument("session")
     p_close.add_argument("--why", default="")
+    p_close.add_argument("--title", default=None,
+                         help="which of this session's open dispatches to close, by exact title; "
+                              "without it the newest open one goes and the rest are named")
 
     p_prune = sub.add_parser("prune", help="drop closed rows older than N days")
     p_prune.add_argument("--days", type=int, default=14)
@@ -531,7 +567,7 @@ def main(argv):
         print("\n".join(render(rows, verdicts=True)))
         return 0
     if args.cmd == "close":
-        row = close(args.session, args.why, args.path)
+        row = close(args.session, args.why, args.path, title=args.title)
         if row is None:
             print(f"not tracked (or already closed): {args.session}", file=sys.stderr)
             return 1
@@ -572,6 +608,19 @@ def selftest():
         assert [r["session"] for r in closed_rows(path)] == ["s1"]
         assert close("s1", "again", path=path) is None, "closing twice must be a no-op"
         assert close("ghost", "", path=path) is None
+
+        # 2b. One session can hold several dispatches; closing the newest must not hide
+        #     an older one that is still open. The defect this asserts against: reading
+        #     the ledger as "last row per session wins" reported `no open dispatches`
+        #     for a session whose older row had been open for hours (measured
+        #     2026-11-19 on the deployment's own ledger, session 17f00176).
+        add("s4", "older", "the older one's test passes", path=path)
+        add("s4", "newer", "the newer one's test passes", path=path)
+        assert close("s4", "newer is done", path=path, title="newer") is not None
+        still = [r["title"] for r in open_rows(path) if r["session"] == "s4"]
+        assert still == ["older"], f"a closed dispatch hid the open one: {still}"
+        assert close("s4", "older is done", path=path) is not None
+        assert not [r for r in open_rows(path) if r["session"] == "s4"]
 
         # 3. Rendering carries the judgement, not just the id: age + acceptance.
         line = "\n".join(render(open_rows(path)))
