@@ -444,3 +444,30 @@ Select-String -Path 'rel.txt'                      → 读的是 $PWD 下的那�
   - 报告"0 命中"时同时写出**你查的那个字面串**，让下一个人能复核它是不是写错了。
   - 想确认"末条消息有没有提问"，子串查完再看位置：`… --grep "？" --limit 20` 打出的位置号
     若都小于末条记录的位置号，才算"末条没问"；只看 `entries=0/1` 说明不了在哪一条。
+
+## A22. 换了 `/opt/homebrew/bin` 下的二进制、没重启桌面进程 → 定时任务**每一个 run 都在 28s 后 `interrupted`**
+
+**症状**：台账里 `task_runs` 每条都是 `status=failed`、`errorMessage=interrupted`、**用时恰好 28s**、
+`resultSummary` 为空；`finishNote` 写「the tasks loop started and found this run still marked
+`running`: the process that claimed it is gone, so its conversation is the only record left」。
+没有 crash report（`~/Library/Logs/DiagnosticReports` 里没有 `futureos`），日志里也没有 panic——
+所以它看起来**不像崩溃**，容易被当成"这几个任务的提示词坏了"，于是去改提示词（改了也没用）。
+
+**判据是 onset，不是错误文本**：把每个任务的 `future task runs <id> --json` 按时间排开，
+某次之后全部失败、之前全部 completed，且**多个互不相关的任务在同一分钟附近一起变红**
+→ 结构性原因，不是任务自身。再对一下 `ls -l /opt/homebrew/bin/future*` 的 mtime：
+若失败起点紧跟一次 `make install`，就是它（安装后的第一轮开始全灭，安装前最后一轮还是 completed）。
+
+**根因**：`make install` 换掉了 `future`/`futureos`，但**旧的桌面进程还在跑**。定时任务的 run
+由 app 认领、子进程是当时 PATH 上那个**新**二进制；父子版本不匹配，子进程不到 30s 就消失了，
+台账只剩一行 `interrupted`。
+
+**怎么修**：重启桌面进程，让父子都是同一个二进制。
+
+**怎么验**（不要只报"应该好了"）：`future task runs <task> --limit 1 --json` 取一次
+`startedAt/finishedAt/status`。**28s 是死亡线**——跑过 28s 还没 `failed` 就说明活了，等它
+`completed` 再算修好。别用"进程起来了/窗口出现了"当证据。
+
+**顺带的坑**：用 `launchctl submit` 起一个"等 N 秒再重启"的脚本时，脚本里 `kill -0 $NEW` 判活
+会因为**单实例锁**失败而一直报 `FAILED to start`，于是一个 25s 的循环会永久重试下去。重启脚本
+要么判断"进程已在跑且是新二进制"就退出，要么跑完自己 `launchctl remove`。
