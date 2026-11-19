@@ -445,29 +445,43 @@ Select-String -Path 'rel.txt'                      → 读的是 $PWD 下的那�
   - 想确认"末条消息有没有提问"，子串查完再看位置：`… --grep "？" --limit 20` 打出的位置号
     若都小于末条记录的位置号，才算"末条没问"；只看 `entries=0/1` 说明不了在哪一条。
 
-## A22. 换了 `/opt/homebrew/bin` 下的二进制、没重启桌面进程 → 定时任务**每一个 run 都在 28s 后 `interrupted`**
+## A22. 换了 `/opt/homebrew/bin` 下的二进制再重启时，**重启脚本自己会把服务打成瞎的**：run 全部 28s `interrupted`，扫描器同时 `transport error`
 
-**症状**：台账里 `task_runs` 每条都是 `status=failed`、`errorMessage=interrupted`、**用时恰好 28s**、
-`resultSummary` 为空；`finishNote` 写「the tasks loop started and found this run still marked
-`running`: the process that claimed it is gone, so its conversation is the only record left」。
-没有 crash report（`~/Library/Logs/DiagnosticReports` 里没有 `futureos`），日志里也没有 panic——
-所以它看起来**不像崩溃**，容易被当成"这几个任务的提示词坏了"，于是去改提示词（改了也没用）。
+**两个症状，一个动作**：
+
+- 台账里 `task_runs` 每条都是 `status=failed`、`errorMessage=interrupted`、**用时恰好 28s**、
+  `resultSummary` 为空；`finishNote` 写「the tasks loop started and found this run still marked
+  `running`: the process that claimed it is gone, so its conversation is the only record left」。
+  没有 crash report（`~/Library/Logs/DiagnosticReports` 里没有 `futureos`），日志里也没有 panic——
+  所以它看起来**不像崩溃**，容易被当成"这几个任务的提示词坏了"，于是去改提示词（改了也没用）。
+- 同一段时间里 `logs/scan.log` 一轮一轮地报
+  `session list failed rc=1: unable to connect to Future Agent (…/run/agent.sock: transport error)`，
+  `logs/decide.log` 只剩 `agent unreachable (rc=1); deferring … wake`：**事件扫不进来、心跳也唤醒不了**，
+  整段时间没有任何一次唤醒。`reports/blind.md` 会写下来，但**要等你先能跑起一个 run 才读得到**——
+  也就是说这段时间里没有人会知道，除了事后。
 
 **判据是 onset，不是错误文本**：把每个任务的 `future task runs <id> --json` 按时间排开，
 某次之后全部失败、之前全部 completed，且**多个互不相关的任务在同一分钟附近一起变红**
 → 结构性原因，不是任务自身。再对一下 `ls -l /opt/homebrew/bin/future*` 的 mtime：
 若失败起点紧跟一次 `make install`，就是它（安装后的第一轮开始全灭，安装前最后一轮还是 completed）。
 
-**根因**：`make install` 换掉了 `future`/`futureos`，但**旧的桌面进程还在跑**。定时任务的 run
-由 app 认领、子进程是当时 PATH 上那个**新**二进制；父子版本不匹配，子进程不到 30s 就消失了，
-台账只剩一行 `interrupted`。
+**根因不是"旧进程还在跑"，而是手写的重启脚本。** 那种"等 N 秒 → `SIGTERM` 旧 pid → 起新的"脚本
+若以**旧 pid** 判活（`kill -0 $OLD`），旧进程一死它每轮都判定"该再起一次"，于是每 20–30 秒起一个
+新 app，`agent.sock` 被反复换掉：CLI 哪一次连上都算运气（→ 扫描器与心跳 rc=1），认领 run 的进程
+在 28 秒内被换掉（→ 每个 run `interrupted`）。`make install` 只是让版本对不齐**成为可能**；
+把症状拉长成几个小时的，是这个循环——`launchctl submit` 起的脚本不会自己退出。
 
-**怎么修**：重启桌面进程，让父子都是同一个二进制。
+**怎么查（两条命令）**：`grep -c "restarted, pid" <重启脚本的日志>`——**不等于 1 就是它**；
+`ls -l ~/.future/run/agent.sock` 的 mtime 每半分钟在动是旁证。日志里成百上千行 `starting …`
+说明脚本还在循环，先 `launchctl remove <label>` + `pkill -f <脚本>` 再谈其它。
 
-**怎么验**（不要只报"应该好了"）：`future task runs <task> --limit 1 --json` 取一次
-`startedAt/finishedAt/status`。**28s 是死亡线**——跑过 28s 还没 `failed` 就说明活了，等它
-`completed` 再算修好。别用"进程起来了/窗口出现了"当证据。
+**怎么修**：停掉循环，然后**只起一次** app。重启脚本的判活对象必须是"新的那个进程"
+（`ps -o command= -p <新pid>` 看着是 `/opt/homebrew/bin/futureos`），不是"旧 pid 还在不在"；
+它也不许自己重试——起一次、判一次、不对就退出，把日志留给下一个人。
 
-**顺带的坑**：用 `launchctl submit` 起一个"等 N 秒再重启"的脚本时，脚本里 `kill -0 $NEW` 判活
-会因为**单实例锁**失败而一直报 `FAILED to start`，于是一个 25s 的循环会永久重试下去。重启脚本
-要么判断"进程已在跑且是新二进制"就退出，要么跑完自己 `launchctl remove`。
+**怎么验**（"进程起来了"不算证据，三句都要有）：
+1. `grep -c "restarted, pid" <日志>` == 1；
+2. `future session list --json | jq '.sessions|length'` 间隔一个扫描周期**连跑两次**，都返回同一个非零数
+   （rc≠0 或数量在动，就说明 socket 还在被换）；
+3. `future task runs <task> --limit 1 --json`：**28 秒是死亡线**，跑过 28s 还没 `failed` 才叫活，
+   等它 `completed` 再算修好。
