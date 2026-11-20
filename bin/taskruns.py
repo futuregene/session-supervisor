@@ -17,6 +17,10 @@ module turns that ledger into events, which the existing wake path already knows
 how to act on:
 
   task_run_failed   high    a new run ended in a non-success state
+  task_run_starved  medium  the trigger fired while the previous run of the same task
+                            was still going, so the run was queued and then dropped —
+                            one overlap is noise, a streak means the interval is shorter
+                            than the work
   task_run_empty    medium  a run "completed" without producing any answer
                             (measured twice on the hourly task at prompt v12/v13:
                             a silent no-op nobody noticed)
@@ -60,6 +64,17 @@ import store  # noqa: E402
 # report cancelled runs either, see `REAL_FAILURES` in bin/scan.py).
 FAIL_STATUSES = ("failed", "error", "aborted", "timeout", "crashed")
 QUIET_STATUSES = ("cancelled",)
+
+# A run that never executed still lands in `FAIL_STATUSES`: when a trigger fires while
+# the previous run of the same task is still going, the platform queues it and then
+# drops the queue entry, recording the outcome as `failed` with the message
+# `[cancelled] [RUN_QUEUED] run accepted and queued behind an older run`
+# (measured 2026-11-20 09:27 on 美股夜盘盯盘与迭代: `--every 30m` behind a run that took
+# longer than 30 minutes, which woke the supervisor at high priority for work that was
+# never done and never lost). The marker is the evidence, not the status spelling: a
+# queued-then-dropped run says nothing about the task's health, and reporting it as a
+# failure is the same class of mistake as a checker that cannot go red.
+QUEUED_MARKERS = ("[run_queued]", "queued behind an older run")
 
 # A run row is written when the run *starts* (`status = running`), and
 # `future task runs` lists it right away (the query has no status filter). So a poll
@@ -155,10 +170,20 @@ def run_text(run):
     return (run.get("resultSummary") or run.get("resultText") or "").strip()
 
 
+def queued_overlap(run):
+    """True when the run never executed: queued behind an older one, then dropped."""
+    if (run.get("status") or "").lower() not in FAIL_STATUSES:
+        return False
+    err = (run.get("errorMessage") or "").lower()
+    return any(m in err for m in QUEUED_MARKERS)
+
+
 def anomalies(run):
     """Events one finished run is entitled to, independent of any threshold."""
     status = (run.get("status") or "").lower()
     out = []
+    if queued_overlap(run):
+        return out  # never ran — the streak rule in `collect` owns this case
     if status in FAIL_STATUSES:
         out.append(("task_run_failed", "high",
                     f"定时任务运行失败：{status}",
@@ -240,7 +265,8 @@ def collect(cfg=None, state=None, now_ms=None, force=False, fetch=True):
             rec = st["tasks"][tid] = {
                 "name": t.get("name"), "seenRunIds": [], "runsSinceReview": 0,
                 "lastReviewMs": now_ms, "firstSeenMs": now_ms,
-                "failureStreak": 0, "reviewPending": False, "reviewEmittedRuns": 0,
+                "failureStreak": 0, "overlapStreak": 0,
+                "reviewPending": False, "reviewEmittedRuns": 0,
             }
         rec["name"] = t.get("name")
         rec["trigger"] = t.get("trigger")
@@ -259,18 +285,43 @@ def collect(cfg=None, state=None, now_ms=None, force=False, fetch=True):
                 # counts toward a review — otherwise the first scan after this ships
                 # would ask to review 17 already-settled runs at once.
                 continue
-            rec["runsSinceReview"] = int(rec.get("runsSinceReview") or 0) + 1
             status = (r.get("status") or "").lower()
-            if status in FAIL_STATUSES:
+            overlap = queued_overlap(r)
+            # A dropped queue entry is not a run: it must not inflate the review
+            # counter (the digest would then describe work that never happened) and
+            # it says nothing about the task's health either way.
+            if not overlap:
+                rec["runsSinceReview"] = int(rec.get("runsSinceReview") or 0) + 1
+            if overlap:
+                rec["overlapStreak"] = int(rec.get("overlapStreak") or 0) + 1
+            elif status in FAIL_STATUSES:
                 rec["failureStreak"] = int(rec.get("failureStreak") or 0) + 1
+                rec["overlapStreak"] = 0
             else:
                 rec["failureStreak"] = 0
+                rec["overlapStreak"] = 0
             ver = r.get("promptVersion")
             if ver and ver != rec.get("lastPromptVersion"):
                 rec["promptVersionChangedAtMs"] = now_ms
             rec["lastPromptVersion"] = ver
             rec["lastRunId"] = r.get("id")
             rec["lastStartedAtMs"] = r.get("startedAt")
+            # One overlap is the noise of a tight schedule; a streak is the schedule
+            # itself being wrong (measured: `--every 30m` behind runs of ~60–90 min).
+            starved_after = int(cfg.get("task_starved_after", 3) or 3)
+            streak = int(rec.get("overlapStreak") or 0)
+            if overlap and starved_after > 0 and streak and streak % starved_after == 0:
+                events.append({
+                    "id": event_id("task_run_starved", f"{tid}-{streak}"),
+                    "kind": "task_run_starved", "priority": "medium",
+                    "sessionId": "", "sessionName": (t.get("name") or "")[:80],
+                    "summary": f"定时任务『{(t.get('name') or '')[:24]}』连续 {streak} 次被上一轮挤掉（这一轮从未运行）",
+                    "detail": {"runId": r.get("id"), "taskId": tid, "task_id": tid,
+                               "taskName": t.get("name"), "trigger": rec.get("trigger"),
+                               "overlapStreak": streak,
+                               "fix": "把 --every 调大（大于一轮的实际耗时），或让任务自己排队"},
+                    "detectedAtMs": now_ms,
+                })
             for kind, prio, summary, detail in anomalies(r):
                 events.append({
                     "id": event_id(kind, r.get("id")), "kind": kind, "priority": prio,

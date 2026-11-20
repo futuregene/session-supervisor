@@ -85,6 +85,66 @@ def main() -> int:
           [e for e in ev4 if e["kind"].startswith("task_run")] == [],
           f"{[e['kind'] for e in ev4]}")
 
+    # 5b. a run that was queued behind an older run and then dropped is NOT a failure.
+    # The platform reports it as `failed` with `[cancelled] [RUN_QUEUED] …`; waking the
+    # supervisor at high priority for work that never ran and never lost is how a real
+    # failure later gets read as noise (measured 2026-11-20 09:27, `--every 30m` behind
+    # a run that took longer than 30 minutes).
+    queued = "[cancelled] [RUN_QUEUED] run accepted and queued behind an older run"
+    st7 = {}
+    led7 = [run("q0")]
+    mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(led7))
+    mod.collect({"task_review_every_runs": 6, "task_poll_seconds": 0}, state=st7,
+                now_ms=70_000, force=True, fetch=True)  # baseline
+    led7.append(run("q1", "failed", "", err=queued))
+    ev, st7 = mod.collect({"task_review_every_runs": 6, "task_poll_seconds": 0},
+                          state=st7, now_ms=71_000, force=True, fetch=True)
+    check("a queued-then-dropped run raises no task_run_failed",
+          [e for e in ev if e["kind"] == "task_run_failed"] == [], f"{[e['kind'] for e in ev]}")
+    check("a queued-then-dropped run is not counted as a run",
+          st7["tasks"]["tsk_demo"]["runsSinceReview"] == 0,
+          f"{st7['tasks']['tsk_demo']['runsSinceReview']}")
+    check("a queued-then-dropped run does not start a failure streak",
+          st7["tasks"]["tsk_demo"]["failureStreak"] == 0,
+          f"{st7['tasks']['tsk_demo']['failureStreak']}")
+
+    # 5c. …but a streak of them is the schedule being wrong, and says so once per
+    # `task_starved_after` overlaps, at medium priority — never as a failure.
+    got7 = []
+    starved = []
+    for i in range(2, 6):
+        led7.append(run(f"q{i}", "failed", "", err=queued))
+        ev, st7 = mod.collect({"task_review_every_runs": 6, "task_poll_seconds": 0,
+                               "task_starved_after": 3},
+                              state=st7, now_ms=71_000 + i * 1000, force=True, fetch=True)
+        got7 += [e["kind"] for e in ev]
+        starved += [e for e in ev if e["kind"] == "task_run_starved"]
+    check("three overlaps in a row -> task_run_starved",
+          got7.count("task_run_starved") == 1, f"{got7}")
+    check("a starvation streak is medium, not high, and never a failure",
+          "task_run_failed" not in got7
+          and all(e["priority"] == "medium" for e in starved), f"{got7}")
+    check("the starvation event names the trigger so the fix is visible",
+          bool(starved) and starved[0]["detail"].get("trigger") == "every 60m",
+          f"{starved and starved[0]['detail']}")
+    check("fourth overlap does not emit the event again",
+          got7.count("task_run_starved") == 1, f"{got7}")
+    led7.append(run("q9"))
+    ev, st7 = mod.collect({"task_review_every_runs": 6, "task_poll_seconds": 0,
+                           "task_starved_after": 3},
+                          state=st7, now_ms=80_000, force=True, fetch=True)
+    check("one real run clears the overlap streak",
+          st7["tasks"]["tsk_demo"]["overlapStreak"] == 0,
+          f"{st7['tasks']['tsk_demo']['overlapStreak']}")
+    # the guard must not swallow a genuine failure: same ledger, one real 502
+    led7.append(run("q10", "failed", "", err="502 Bad Gateway"))
+    ev, st7 = mod.collect({"task_review_every_runs": 6, "task_poll_seconds": 0,
+                           "task_starved_after": 3},
+                          state=st7, now_ms=81_000, force=True, fetch=True)
+    check("a real failure right after an overlap streak still wakes at high priority",
+          [(e["kind"], e["priority"]) for e in ev if e["kind"] == "task_run_failed"]
+          == [("task_run_failed", "high")], f"{[(e['kind'], e['priority']) for e in ev]}")
+
     # 6. the review is asked for by itself after `every` runs, exactly once
     st2 = {}
     mod.fetch_tasks = lambda _cfg: ([T], "")

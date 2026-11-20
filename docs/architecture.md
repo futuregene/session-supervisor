@@ -81,6 +81,7 @@ runbooks/supervisor-daemon.md）——只负责让下一行一直活着
 | `stalled` | medium | streaming 中长时间无新记录 | 判断真卡假卡，可恢复则催一次 |
 | `new_session` | low | 新会话出现 | 默认积极，看是否值得介入（见 `POLICY.md` §A） |
 | `task_run_failed` | high | 定时任务某一轮非成功结束 | 读错误；可改提示词避免就改，平台侧则记录（见 [task-review.md](task-review.md)） |
+| `task_run_starved` | medium | 触发时上一轮还在跑，这一轮排队后被丢掉（台账记作 `failed` + `[RUN_QUEUED]`） | **不是失败**：偶尔一次是噪声；连续到 `task_starved_after`（默认 3）说明 `--every` 比一轮耗时还短，把间隔调大 |
 | `task_run_empty` | medium | 定时任务“完成”了但无任何输出 | 查是否被指示“无需动作就不输出” |
 | `task_review` | medium | 定时任务已积累 N 轮未复盘 | 读 `taskruns.py digest`，改就改提示词，最后 `reviewed <id>` |
 | `external` | 按 `trust` 封顶 | 外部应用（GitHub/CI/IM/邮件/脚本）投递的一条事实 | 先按 `detail.payload_ref` 读正文再判断；`action_class=observe` 时只记录；不需要动作就 ack |

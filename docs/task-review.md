@@ -1,6 +1,6 @@
 # docs/task-review.md — 定时任务的运行与复盘
 
-> **何时读**：收到 `task_review` / `task_run_failed` / `task_run_empty` 事件时；或想改某个定时任务的提示词、怀疑它白跑；或要新增定时任务并决定"跑完留不留会话"时。
+> **何时读**：收到 `task_review` / `task_run_failed` / `task_run_starved` / `task_run_empty` 事件时；或想改某个定时任务的提示词、怀疑它白跑；或要新增定时任务并决定"跑完留不留会话"时。
 
 ## 1. 为什么需要这条通道
 
@@ -18,6 +18,7 @@
 | kind | 优先级 | 含义 | 处置 |
 |---|---|---|---|
 | `task_run_failed` | high | 新一轮运行非成功结束 | 读错误；能靠改提示词/参数避免就改，属平台侧（网关 5xx、磁盘）则只记录 |
+| `task_run_starved` | medium | 触发时上一轮还在跑，这一轮被排队后又丢掉（台账写作 `failed` + `[RUN_QUEUED]`） | **不是失败**：一次是噪声，连续 `task_starved_after`（默认 3）次说明 `--every` 比一轮的实际耗时还短 → 把间隔调大 |
 | `task_run_empty` | medium | 状态 `completed` 但输出为空 | 静默空跑，最值得查：通常是指令让它"无需动作就不输出" |
 | `task_review` | medium | 距上次复盘已积累 N 轮（默认 6，且距上次复盘已过 `task_review_min_hours`；或连续两次失败） | 见 §4，做完 `taskruns.py reviewed <id>` |
 
