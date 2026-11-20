@@ -137,3 +137,25 @@ state 重写一份（`digest(..., task=, runs=, state=)`，不必再联网），
 在它还没结束时就起了新一轮"**，再谈改提示词。判存活看上一次 run 的 `finished_at`
 是否已存在；会话跑完就删的任务只能靠台账。并发起两轮还会让它们抢同一个限流口，
 第二轮在里面等，时长因此再翻倍。
+
+### 7.1 第三种成因：agent 自己重启了（和上面两种别混）
+
+台账同样是 `failed / interrupted`、输出 0 字，但**会话没有结束**：宿主（桌面应用）被重新拉起后，
+在跑的 run 被丢弃，run ledger 里那条的原因写着 `Agent restarted before completion`；
+而会话本身通常自动续跑（`future session status <id>` 仍是 `isStreaming: true`，
+`bin/peek.py <id>` 能看到它在重启后接着干）。所以这条与"任务崩了"和"有人起了新一轮"都不同：
+**它既不是逻辑错，也不一定白跑**。
+
+见到 interrupted 先按顺序做三件事，**别急着改提示词、也别补派一轮**：
+
+1. **是不是重启**：看宿主进程的启动时刻（`ps -eo pid,lstart,command | grep futureos`）是否落在该 run 的
+   started/finished 之间。落进去就是重启，与任务逻辑无关。
+2. **仓库有没有被留成半截**（run 在合并中途被杀会留下冻结分支 / armed auto-merge / 锁文件）：
+   `git status --short` · `git ls-remote origin 'refs/heads/pr/*'` · `gh pr list --state open` ·
+   `ls .git/index.lock .git/rebase-merge .git/rebase-apply`。一次核对比重新派单便宜得多。
+3. **那个会话还在不在跑**：还在跑就**不发消息、不补派**——它自己会做完（`bin/send.py` 也会以退出码 3 拒发）；
+   已经停了且仓库干净，才考虑要不要重起一轮。
+
+顺带一个会误导人的东西：`~/Library/Logs/DiagnosticReports/future_host-*.ips` 里的
+`SIGABRT` / `abort() called` 常常是**测试自己**——`future_host::tasks::tests::claims_a_run_and_dies_child`
+故意 abort 一个子进程来验崩溃恢复。看 faulting frame 里的符号名再下结论，别把测试当事故。
