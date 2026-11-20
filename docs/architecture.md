@@ -87,8 +87,18 @@ runbooks/supervisor-daemon.md）——只负责让下一行一直活着
 | `service_degraded` | high | 服务探针判本机某个服务/索引退化（`detail.criteria` 说哪一条） | 只读探针已给出失败日期与最后错误；重启服务、补索引是**另一个决定**，按 `POLICY.md` 走 |
 
 同一会话同一状态只报一次（去重键含事件类型、时间戳与 ordinal，见 `scan.py::emit`）。
-`awaiting_user` 在**唤醒之前**还多一道闸：非提问且该会话正在被用户连续使用（窗口内多次 completed run）→
-事件被 ack、不唤醒（判据与失效方式见 [throttle-and-budget.md](throttle-and-budget.md)）。
+`awaiting_user` 在**唤醒之前**还多两道闸：
+
+1. **用户正在这条会话里说话**：非提问且该会话正在被用户连续使用（窗口内多次 completed run）→
+   事件被 ack、不唤醒（判据与失效方式见 [throttle-and-budget.md](throttle-and-budget.md)）。
+2. **会话自声明空转**：会话在最后一条消息里写下标记 `[supervisor:idle]`，表示“这一停没有需要谁动手的事”。
+   扫描器只在 `questionLike` 恰为 `false` 时才给事件加 `detail.idleDeclared`（提问判定在**去掉标记后**的文本上重做），
+   `decide.py` 只在 `low` + 非提问 + 该标记**三者同时成立**时 ack 该事件、不唤醒；
+   `bin/config.json` 的 `idle_declared_suppress: false` 是关法。
+   **谁该写**：只有按设计就该空转的会话（例如时间窗之外的定时任务）。
+   写了等于一句承诺：**这一停没有任何待办，也没有问用户的问题**——有要做的、或问了什么，就不能写。
+   判断口径是标记本身，不做文本推断：扫描器不会因为某句话“像是跳过”而压掉唤醒（坑见
+   [gotcha-scan.md](gotcha-scan.md) B16）。
 `task_*` 三类来自 `taskruns.py`：**无会话可看**（任务跑完即删会话），按 run id 去重，任务第一次被看见时只建基线。
 
 ## 派单前先查重

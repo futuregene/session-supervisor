@@ -248,6 +248,46 @@ def recent_completed_runs(cfg, sid, now=None, quiet_minutes=DEFAULT_ACTIVE_QUIET
     return count_completed_runs(entries, cutoff_ms=int((now - float(quiet_minutes) * 60) * 1000))
 
 
+def self_declared_idle(cfg, pending):
+    """(event ids to ack, detail) for stops that say themselves there is nothing to act on.
+
+    The scanner stamps `detail.idleDeclared` only when the session's own last message
+    carries the idle marker *and* its own question check does not call it a question
+    (`scan.declared_idle`). This is the second, independent gate on that decision,
+    because the quiet path is the one nobody notices when it is wrong:
+
+      * `idleDeclared` must be exactly `True` — an absent field is "not declared";
+      * `questionLike` must be exactly `False` — unknown is not "not a question";
+      * the priority must be `low`. The marker may quiet **only** that combination:
+        a `medium`/`high` stop keeps its wake even carrying it, so one bug in the
+        marker costs a wake rather than an answer.
+
+    Costs no subprocess (unlike `active_user_suppressed`, which reads a transcript per
+    session), so it runs before that check: the events it retires would otherwise each
+    spend a `future` call to learn what the session already said.
+    """
+    if not cfg.get("idle_declared_suppress", True):
+        # The documented off switch, same shape as `active_user_quiet_minutes: 0`:
+        # a suppression nobody can turn off is a suppression nobody can trust.
+        return [], ""
+    quiet = []
+    for e in pending:
+        detail = e.get("detail") or {}
+        if not e.get("id") or e.get("kind") != "awaiting_user":
+            continue
+        if e.get("priority") != "low":
+            continue
+        if detail.get("questionLike") is not False or detail.get("idleDeclared") is not True:
+            continue
+        quiet.append(e)
+    if not quiet:
+        return [], ""
+    names = ", ".join(f"{str(e.get('sessionName') or e.get('sessionId'))[:28]}" for e in quiet[:3])
+    if len(quiet) > 3:
+        names += f" +{len(quiet) - 3}"
+    return [e["id"] for e in quiet], f"{names}: self-declared idle"
+
+
 def active_user_suppressed(cfg, pending, now=None):
     """(event ids to ack, detail) for stops the user is actively answering himself.
 
@@ -448,6 +488,25 @@ def main():
         subprocess.run([py, os.path.join(WATCH, "bin", "inbox.py"), "ack"] + suppressed,
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         log(f"guard-suppressed {len(suppressed)} event(s) in {len(blocked)} session(s); acked")
+
+    # ── a stop that declares itself idle ─────────────────────────────────────
+    # A scheduled task outside its window answers "nothing to do, skipping" and stops
+    # every 30 minutes, forever; each round used to buy one wake that could only
+    # conclude "nothing to act on". Retired here instead — the event lands in
+    # handled.jsonl with its timestamp, so the silence stays auditable, and a failure
+    # to ack wakes as before rather than silencing on a half-done bookkeeping step.
+    idle_ids, idle_detail = self_declared_idle(cfg, pending)
+    if idle_ids:
+        try:
+            moved, _kept = inbox_mod.ack(idle_ids, pending_path=PENDING, handled_path=HANDLED,
+                                        now_ms=int(now * 1000))
+        except Exception as exc:  # noqa: BLE001
+            log(f"self-declared-idle suppression could not ack ({type(exc).__name__}: {exc}); not suppressing")
+        else:
+            retired = {m.get("id") for m in moved}
+            pending = [e for e in pending if e.get("id") not in retired]
+            log(f"self-declared-idle: acked {len(moved)} low awaiting_user event(s) "
+                f"({idle_detail}); the session said there is nothing to act on, not waking")
 
     # ── the user is in that conversation right now ───────────────────────────
     # Unlike the deferral above, this *retires* the events: once the user has answered,

@@ -55,6 +55,19 @@ Q_MARKERS = ("请确认", "请提供", "需要你", "要不要", "是否要", "�
              "请告知", "等你决定", "由你决定", "请选择", "需要我", "可以吗",
              "麻烦你", "问一下你", "想确认", "你倾向", "按哪个")
 
+# A session can say, in so many words, that this stop has nothing for anyone to act
+# on: a scheduled task outside its window answers "not trading hours, skipping" and
+# then stops, four times an hour, forever. Told apart from an ordinary stop by a
+# marker the *session itself* writes — never by guessing at the wording, because a
+# guess that is wrong in the quiet direction hides a session that really asked the
+# user something.
+#
+# Defined once, here. `bin/decide.py` only reads the boolean this file stamps on the
+# event (`detail.idleDeclared`), so no other module has to spell the text; the one
+# other place it appears is the task prompt that writes it (a task prompt is not in
+# this repo — see docs/architecture.md, "自声明空转").
+IDLE_MARKER = "[supervisor:idle]"
+
 
 def log(msg):
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [scan] {msg}", flush=True)
@@ -213,6 +226,52 @@ def looks_like_question(text):
             and not last.startswith(("#", "|", ">")):
         return True
     return False
+
+
+# Trailing characters a marker can leave behind (a wrapper parenthesis, a newline, a
+# full-width space). Trimmed only when a marker was present, so a marker-free message
+# is read exactly as before. Trimming can only make the text look *more* like a
+# question, which is the safe direction.
+_MARKER_TAIL_TRIM = " \t\r\n\u3000()（）[]【】「」'\""
+
+
+def strip_idle_marker(text):
+    """The message as it reads without the marker (unchanged when there is none).
+
+    The question check must see the sentence the session actually ended with. The
+    marker is a trailing token, so leaving it in the text changes the ending to `]`
+    and a real question ("…要我改一下吗？[supervisor:idle]") stops looking like one —
+    exactly the direction that must never go quiet. Both the `questionLike` signal and
+    `declared_idle` below read the stripped text for that reason.
+    """
+    text = text or ""
+    if IDLE_MARKER not in text:
+        return text
+    return text.replace(IDLE_MARKER, "").rstrip(_MARKER_TAIL_TRIM)
+
+
+def declared_idle(text, question_like):
+    """True when the stop says *itself* that there is nothing to act on.
+
+    The only way a `low` stop may be retired without waking anyone, and it fails open
+    in every direction:
+
+      * `question_like` must be exactly `False`. A missing/unknown value (`None`) is
+        not "not a question" — that keeps waking us, as before.
+      * the marker must sit in the trailing window `looks_like_question` reads, so a
+        marker quoted in the middle of a long report cannot speak for the sentence the
+        session actually ended with;
+      * a text its own question check still calls a question stays a question, even
+        with the marker on it (checked on the marker-stripped text, so the marker
+        cannot hide a trailing `？`). Waking once too often costs one run; staying
+        quiet about a real question costs the answer, and that is the asymmetry this
+        predicate exists to respect.
+    """
+    if question_like is not False:
+        return False
+    if IDLE_MARKER not in (text or "").strip()[-400:]:
+        return False
+    return not looks_like_question(strip_idle_marker(text))
 
 
 def skip_goal_session(sid, name, objectives, supervisor, workers=()):
@@ -666,11 +725,19 @@ def main():
                  {"approvals": appr}, key_extra=str(last_ord))
 
         if (not streaming) and last_kind == "assistant" and total:
-            q = looks_like_question(a_text)
+            # The marker must not be what decides whether this reads as a question.
+            q = looks_like_question(strip_idle_marker(a_text))
+            detail = {"lastAssistantOrdinal": a_ord, "questionLike": q,
+                      "lastAssistantText": a_text[-1500:]}
+            # Stamped, never inferred: `decide.py` retires such a stop instead of
+            # waking on it (see `declared_idle` above and docs/architecture.md).
+            # Only the `low` case can carry it, because only a non-question stop is
+            # low — a question is `medium` and keeps its wake whatever it says.
+            if declared_idle(a_text, q):
+                detail["idleDeclared"] = True
             emit(rec, base, "awaiting_user", "medium" if q else "low",
                  "已停下，等待用户回复" + ("（疑似提问）" if q else ""),
-                 {"lastAssistantOrdinal": a_ord, "questionLike": q,
-                  "lastAssistantText": a_text[-1500:]}, key_extra=str(last_ord),
+                 detail, key_extra=str(last_ord),
                  stamp=lastMs, fresh=lastMs)
 
         rec["sig"] = sig

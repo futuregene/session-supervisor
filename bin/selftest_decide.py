@@ -523,6 +523,111 @@ with tempfile.TemporaryDirectory() as tmp:
                          cfg_extra=backoff)
     check("a new pending id still takes the fast path", len(calls), 1)
 
+# ── a stop that declares itself idle ────────────────────────────────────────
+# A scheduled task outside its window answers "非交易时段，跳过" and stops every 30
+# minutes, all night; each round emitted a `low`/`questionLike=false` event, so each
+# round woke a turn whose whole content was "nothing to act on" — six wakes between
+# 05:21 and 08:03, none of which had anything to do. The quiet path here is the one
+# that cannot be noticed when it is wrong, so the safety direction is pinned three
+# ways: the marker retires a stop (a), the same text without it still wakes (b), and
+# a stop that also asks something wakes even carrying the marker (c).
+print("self-declared idle (a marker the session writes, never a guess about its words)")
+
+import importlib.util as _ilu
+
+_scan_spec = _ilu.spec_from_file_location("scan_for_idle", os.path.join(ROOT, "bin", "scan.py"))
+scan_mod = _ilu.module_from_spec(_scan_spec)
+_scan_spec.loader.exec_module(scan_mod)
+
+IDLE_TEXT = "非交易时段（22:15–05:20 之外），跳过本轮盯盘。"
+
+
+def idle_event(eid, text=IDLE_TEXT, marker=True, question=None, prio=None):
+    """An `awaiting_user` row shaped exactly as `scan.py` emits it.
+
+    Built through the scanner's own predicates, so these cases exercise the hand-off
+    the rule depends on. A hand-written `idleDeclared` flag would stay green after the
+    scanner stopped stamping it; this cannot.
+    """
+    body = f"{text} {scan_mod.IDLE_MARKER}" if marker else text
+    q = scan_mod.looks_like_question(scan_mod.strip_idle_marker(body)) if question is None else question
+    detail = {"lastAssistantOrdinal": 1, "questionLike": q, "lastAssistantText": body}
+    if scan_mod.declared_idle(body, q):
+        detail["idleDeclared"] = True
+    return {"id": eid, "kind": "awaiting_user", "sessionId": "s1",
+            "sessionName": "美股夜盘盯盘与迭代", "summary": "已停下，等待用户回复",
+            "priority": prio or ("medium" if q else "low"),
+            "detectedAtMs": int(_t.time() * 1000), "detail": detail}
+
+
+def idle_rule(rows, cfg_extra=None):
+    cfg = dict(cfg_extra or {})
+    return decide.self_declared_idle(cfg, rows)[0]
+
+
+check("(a) a self-declared idle stop is retired from the wake set",
+      idle_rule([idle_event("ev_a")]), ["ev_a"])
+check("(b) the same stop without the marker is not",
+      idle_rule([idle_event("ev_b", marker=False)]), [])
+check("(c) a marker on a stop that asks him something is not (fail-open)",
+      idle_rule([idle_event("ev_c", text=IDLE_TEXT + " 要我改一下触发时间吗？")]), [])
+_unknown = idle_event("ev_d", prio="low")
+del _unknown["detail"]["questionLike"]
+check("a missing questionLike is unknown, not 'not a question'",
+      idle_rule([_unknown]), [])
+check("a medium stop is never quieted, whatever it carries",
+      idle_rule([idle_event("ev_e", prio="medium")]), [])
+check("the documented off switch turns it back into a wake",
+      idle_rule([idle_event("ev_f")], {"idle_declared_suppress": False}), [])
+check("an `idleDeclared` that is not exactly True does not count",
+      idle_rule([{"id": "ev_g", "kind": "awaiting_user", "priority": "low", "sessionId": "s1",
+                  "detail": {"questionLike": False, "idleDeclared": "true"}}]), [])
+check("a high/medium event of another kind is untouched",
+      idle_rule([{"id": "ev_h", "kind": "run_error", "priority": "low", "sessionId": "s1",
+                  "detail": {"questionLike": False, "idleDeclared": True}}]), [])
+
+# ... and the wake path itself, since that is what the user pays for.
+def handled_ids(tmp):
+    """Ids retired into handled.jsonl. A red run must report, not traceback: when
+    nothing was acked the file does not exist at all."""
+    path = os.path.join(tmp, "inbox", "handled.jsonl")
+    if not os.path.exists(path):
+        return []
+    return [json.loads(ln).get("id") for ln in open(path, encoding="utf-8") if ln.strip()]
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    rc, calls = run_main(tmp, lambda argv, **kw: None, pending_rows=(idle_event("ev_a"),),
+                         cfg_extra=E2E_CFG)
+    check("(a) the idle stop does not buy a wake", len(calls), 0)
+    check("(a) it is acked, not left to ride the heartbeat", pending_ids(tmp), [])
+    check("(a) the retirement is recorded as handled", handled_ids(tmp), ["ev_a"])
+    check("(a) the log says why (not a silent hole)",
+          "self-declared-idle" in log_text(tmp), True)
+
+with tempfile.TemporaryDirectory() as tmp:
+    rc, calls = run_main(tmp, lambda argv, **kw: None,
+                         pending_rows=(idle_event("ev_b", marker=False),),
+                         cfg_extra=E2E_CFG)
+    check("(b) the same text without the marker still wakes", len(calls), 1)
+    check("(b) and its event stays pending", pending_ids(tmp), ["ev_b"])
+
+with tempfile.TemporaryDirectory() as tmp:
+    rc, calls = run_main(tmp, lambda argv, **kw: None,
+                         pending_rows=(idle_event("ev_c", text=IDLE_TEXT + " 要我改一下触发时间吗？"),),
+                         cfg_extra=E2E_CFG)
+    check("(c) a question carrying the marker still wakes", len(calls), 1)
+    check("(c) and its event stays pending", pending_ids(tmp), ["ev_c"])
+
+# Two sessions at once: the one that declared itself idle is retired, the one that
+# merely stopped keeps its ordinary path. A marker must never quiet a neighbour.
+with tempfile.TemporaryDirectory() as tmp:
+    other = dict(idle_event("ev_b", marker=False), sessionId="s2")
+    rc, calls = run_main(tmp, lambda argv, **kw: None,
+                         pending_rows=(idle_event("ev_a"), other), cfg_extra=E2E_CFG)
+    check("only the declared stop is retired", pending_ids(tmp), ["ev_b"])
+    check("the other session still wakes", len(calls), 1)
+
 print()
 if FAILED:
     print(f"FAILED ({len(FAILED)}):")

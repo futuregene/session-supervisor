@@ -25,6 +25,7 @@
 | **事件所属会话已经不存在** | **ack 掉、不唤醒**：`session retention = delete` 的定时任务一轮跑完即删会话，而它在删掉前几秒已经发过 `awaiting_user`；那轮本身由任务台账（`taskruns.py`）看着。事件进 `handled.jsonl`（可审计），日志写明会话数与 id | `bin/decide.py` 的 `session_states()`、`bin/selftest_decide.py` |
 | low 事件 | 只有**新** low 事件才唤醒（`has_new_pending`），另受抖动闸限制，最坏延迟 `config.low_wake_minutes` | `bin/decide.py`、`bin/selftest_decide.py` |
 | **用户正在这条会话里连续对话** | `awaiting_user` 且 `questionLike=false`、该会话在 `active_user_quiet_minutes` 内有 ≥ `active_user_min_run` 次 `completed` run → **ack 掉、不唤醒**（事件进 `handled.jsonl`，日志写明原因与 run 数）；**提问一律不抑制** | `bin/decide.py` 的 `active_user_suppressed()`、`config.active_user_quiet_minutes/min_run` |
+| **会话自声明空转** | 事件 `priority=low` + `questionLike` 恰为 `false` + 会话最后一条写了 `[supervisor:idle]`（扫描器因此给事件加 `idleDeclared`）→ **ack 掉、不唤醒**（进 `handled.jsonl`，日志写 `self-declared-idle`）；三者缺一即照旧唤醒 | `bin/decide.py` 的 `self_declared_idle()`、`bin/scan.py::declared_idle`、`config.idle_declared_suppress` |
 | 心跳 | **空闲不发**、**没有新事件也不发**：`pending` 里出现上次唤醒未见过的 id 才唤醒 | `config.skip_idle_heartbeat`、`has_new_pending()` |
 | 存活响声 | 即使一直没有新事件，也每隔 `liveness_minutes` 醒一次，避免长静默变成失联 | `config.liveness_minutes` |
 | 单回合外发 | 会话数与工具调用数双上限 | `prompts/turn.md`、`config.max_messages_per_turn` |

@@ -121,3 +121,30 @@
      它的去重签名按 `lastScanTs` 定、**不按措辞定**——话术里带着分钟数，每轮都不一样，
      按措辞去重就永远到不了"说一次"的阈值。
 
+
+### B16 设计上就该空转的会话，会每半小时买一次唤醒
+- **表现**：一个 `every 30m` 的定时任务，提示词第 0 步自带时间窗闸门（"不在窗口内就回一句跳过"）。
+  每轮产出一条 `kind=awaiting_user`、`questionLike=false`、`priority=low` 的事件；`low` 不单独唤醒，
+  于是它按 `low_wake_minutes` 的节奏搭心跳上车——**一夜六次唤醒，每次都没有任何可做的事**。
+- **为什么既有闸够不到**：`active_user_suppressed` 压的是"用户正在连续对话"（窗口内 ≥2 轮 completed run），
+  每 30–60 分钟一轮的空转会话永远够不到；而把那个旋钮放宽是**全局**放宽，会把正在干活的会话的真停顿一起藏起来。
+- **对策（治本，不是猜文本）**：会话自己在最后一条消息里写标记 `[supervisor:idle]`
+  （常量只在 `bin/scan.py` 定义一次：`IDLE_MARKER`）。`scan.py` 命中时给事件加 `detail.idleDeclared=true`，
+  `bin/decide.py::self_declared_idle` 只在 **`low` + `questionLike` 恰为 `false` + `idleDeclared` 恰为 `true`**
+  三者同时成立时 ack 该事件、不唤醒；其余任何组合照旧唤醒。
+- **`fail-open` 是这条规则的立身之本**，四处都往"多唤醒一次"倒：
+  1. `questionLike` 缺失（`None`）不算"不是提问"；
+  2. 标记必须落在 `looks_like_question` 读的**末尾窗口**内——长报告中间引用一句标记不算数；
+  3. 提问判定在**去掉标记之后**的文本上重做（`strip_idle_marker`），所以"…要我改一下吗？[supervisor:idle]"
+     仍然是提问。**这一条不是理论风险**：标记是尾部 token，直接带在问句后面会让末行以 `]` 结尾，
+     裸问号判据当场失效——第一版就踩过，三条断言里跟"提问"有关的两条一起变红；
+  4. 只有 `low` 能被压：`medium`/`high` 的事件带着标记也照样唤醒。
+- **静默要能被审计**：被 ack 的事件落进 `inbox/handled.jsonl`，`logs/decide.log` 写一行
+  `self-declared-idle: acked N low awaiting_user event(s) (…): 会话自己说没有可做的事`。
+  某个会话"该响没响"时，先 grep 这两个地方，再看它最后一条消息里有没有那个标记。
+- **关掉它**：`bin/config.json` 的 `idle_declared_suppress: false`（与 `active_user_quiet_minutes: 0` 同一口径：
+  没有关法的压制等于没法信任的压制）。
+- **断言**：`bin/selftest_decide.py` 的三条合成输入（(a) 有标记 ⇒ 不唤醒；(b) 同一文本去掉标记 ⇒ 唤醒；
+  (c) 带标记但是提问 ⇒ 唤醒），加 `bin/selftest_scan.py` 的 `declared_idle` 单测，
+  加 `bin/selfcheck.py` 的 `self-declared idle wiring`（标记只有一处拼写、`decide` 的三条件、`inbox.ack`、关法、文档）。
+  **只贴绿色不算证据**：把 `declared_idle` 临时改成恒 `False` 重跑，(a) 必须变红。

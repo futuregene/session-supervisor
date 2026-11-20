@@ -187,6 +187,74 @@ def check_active_user_quiet() -> tuple[bool, str]:
                             else f"knobs {quiet}min/{runs} runs, questionLike read, ack auditable")
 
 
+def check_idle_declared_wiring() -> tuple[bool, str]:
+    """The self-declared-idle rule is wired to its ends, and to one marker.
+
+    It silences a wake, so an unwired half is only noticed the day a session that
+    really stopped goes unanswered. What has to stay true:
+
+      * **one marker, one spelling** — the scanner's `IDLE_MARKER` is the only place
+        the literal is defined in `bin/`; a second copy drifts into a marker that the
+        producer writes and the consumer does not look for (and the reverse: the rule
+        quietly stops firing, which is the state this rule exists to leave). This
+        check reads the constant rather than spelling it, so it is not itself a copy.
+      * `scan.py` **stamps the event** (`detail["idleDeclared"]`) and computes
+        `questionLike` on the marker-stripped text, so a marker after a question
+        cannot hide it.
+      * `decide.py` requires the full combination — `low`, `questionLike is False`,
+        `idleDeclared is True` — and retires the event through `inbox.ack`, so the
+        suppression lands in `handled.jsonl` instead of vanishing.
+      * the off switch lives in `bin/config.json`, next to the other one.
+      * `docs/architecture.md` says what the marker means (and carries its spelling),
+        since that is where the kind table's reader looks.
+    """
+    import scan as scan_mod
+
+    marker = scan_mod.IDLE_MARKER
+    problems = []
+    bin_dir = os.path.join(ROOT, "bin")
+    holders = []
+    for name in sorted(os.listdir(bin_dir)):
+        if not name.endswith(('.py', '.sh')):
+            continue
+        try:
+            if marker in open(os.path.join(bin_dir, name), encoding="utf-8").read():
+                holders.append(name)
+        except OSError:
+            continue
+    if holders != ["scan.py"]:
+        problems.append(f"the idle marker is spelled in {holders or 'no file'} — it must be "
+                        "defined once, in bin/scan.py")
+    try:
+        cfg = json.load(open(os.path.join(ROOT, "bin", "config.json"), encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return False, f"bin/config.json unreadable: {exc}"
+    if cfg.get("idle_declared_suppress") is not True:
+        problems.append("bin/config.json: idle_declared_suppress is not true")
+    scan_src = open(os.path.join(ROOT, "bin", "scan.py"), encoding="utf-8").read()
+    decide_src = open(os.path.join(ROOT, "bin", "decide.py"), encoding="utf-8").read()
+    arch = open(os.path.join(ROOT, "docs", "architecture.md"), encoding="utf-8").read()
+    if 'detail["idleDeclared"] = True' not in scan_src:
+        problems.append("bin/scan.py no longer stamps detail.idleDeclared on the event")
+    if "looks_like_question(strip_idle_marker(" not in scan_src:
+        problems.append("bin/scan.py computes questionLike without stripping the marker "
+                        "(a marker after a question would hide it)")
+    if 'cfg.get("idle_declared_suppress"' not in decide_src:
+        problems.append("bin/decide.py does not read idle_declared_suppress (no off switch)")
+    if 'detail.get("questionLike") is not False or detail.get("idleDeclared") is not True' not in decide_src:
+        problems.append("bin/decide.py no longer requires questionLike False AND idleDeclared True")
+    if 'e.get("priority") != "low"' not in decide_src:
+        problems.append("bin/decide.py no longer limits the marker to low-priority stops")
+    if "self_declared_idle(" not in decide_src:
+        problems.append("bin/decide.py no longer calls self_declared_idle")
+    if "inbox_mod.ack(" not in decide_src:
+        problems.append("bin/decide.py retires events without inbox.ack (unauditable suppression)")
+    if marker not in arch:
+        problems.append("docs/architecture.md does not document the idle marker")
+    return (not problems), ("; ".join(problems) if problems
+                            else "one marker in bin/scan.py, combined gate in decide, off switch, documented")
+
+
 def check_inbox_selftest() -> tuple[bool, str]:
     """One live event per (session, kind) — and the folded ones are recorded.
 
@@ -905,6 +973,7 @@ CHECKS = [
     ("blind stall selftest", check_blind_selftest),
     ("decide selftest", check_decide_selftest),
     ("active-user quiet wiring", check_active_user_quiet),
+    ("self-declared idle wiring", check_idle_declared_wiring),
     ("inbox fold selftest", check_inbox_selftest),
     ("prompt split", check_prompt_split),
     ("notice/directives selftest", check_notice_selftest),

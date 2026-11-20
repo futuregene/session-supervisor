@@ -336,6 +336,38 @@ def check_main_tail_reachable() -> int:
         bad += not ok
         first = text.splitlines()[0][:44]
         print(f"  {'ok      ' if ok else 'MISMATCH'} looks_like_question({first!r}) -> {got} (want {want}) :: {ok}")
+
+    # --- behavioural: a stop that declares itself idle ---------------------------
+    # Only one combination may go quiet (`low` + not a question + the marker), and the
+    # dangerous side is "the marker hid a real question". These cases are why the
+    # question check runs on the marker-*stripped* text.
+    idle_cases = [
+        (f"非交易时段，跳过本轮盯盘。 {m.IDLE_MARKER}", False, True),
+        (m.IDLE_MARKER, False, True),
+        ("非交易时段，跳过本轮盯盘。", False, False),
+        # a marker must not turn a question into silence, whichever way it is written
+        (f"要我改一下触发时间吗？ {m.IDLE_MARKER}", False, False),
+        (f"要我改一下触发时间吗？ {m.IDLE_MARKER}", True, False),
+        (f"要我现在提交吗？\n结论见 docs/a.md。\n{m.IDLE_MARKER}", False, False),
+        # unknown is not "not a question"
+        (f"跑完了。 {m.IDLE_MARKER}", None, False),
+        (f"跑完了。 {m.IDLE_MARKER}", True, False),
+        # a marker quoted far from the end does not speak for the ending
+        (f"{m.IDLE_MARKER} " + "细节写在这一段里。" * 60, False, False),
+    ]
+    for text, qlike, want in idle_cases:
+        got = m.declared_idle(text, qlike)
+        ok = got == want
+        bad += not ok
+        first = text.splitlines()[0][:40]
+        print(f"  {'ok      ' if ok else 'MISMATCH'} declared_idle({first!r}, question_like={qlike}) "
+              f"-> {got} (want {want}) :: {ok}")
+    # The helper must leave a marker-free message byte-identical: it is applied to
+    # every stop, and `questionLike` is computed through it.
+    for text in ("跑完了，结果见 reports/x.md。", "要我派这个吗？", ""):
+        ok = m.strip_idle_marker(text) == text
+        bad += not ok
+        print(f"  {'ok      ' if ok else 'MISMATCH'} strip_idle_marker leaves a marker-free text alone :: {ok}")
     return bad
 
 
