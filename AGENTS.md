@@ -165,7 +165,10 @@ sha、把补丁留在主干**，于是**已合入的分支被整条报成待抢�
   （分支模型、worktree、合并判据见 [docs/git-flow.md](docs/git-flow.md) §0 与 §3.1）。
 - **任务提示词会两处漂移，而 `prompts/` 并不覆盖全部任务**：那里只有唤醒与简报那几份；巡检、PR 合并、
   复盘这类长提示词**只在任务库里有一份**，没有可 diff 的源文件。所以改之前先 `ls prompts/` 确认，
-  不存在就用 `future task show <id> --prompt` 把**当前生效的那一份**导出来再改——**先导出、后修改**；
+  不存在就用 `future task show <id> --json | jq -r .prompt` 把**当前生效的那一份**导出来再改
+  ——**先导出、后修改**。**别写 `--prompt`**：它是 setter、需要一个值，导不出任何内容；
+  把它的 stderr 一收就得到 0 字节文件，而 `grep` 对空文件会说"提示词里没有那一行"，
+  于是"导不出来"被读成"库里那份是空的"；
   改完 `future task edit <id> --prompt-file <文件>` 同步（历史与回退看 `future task prompt log <id>`）。
   否则任务跑旧副本，而且唯一的规则库连历史都没有。**改触发时间/周期会改变用户看到的节奏**，先记 `reports/decisions/`。
 - **别把产物写进本仓库**：被处理的会话需要 `future-browser` / `future-image` / `future-slides` 之类时，
