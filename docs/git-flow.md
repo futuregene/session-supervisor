@@ -48,6 +48,13 @@ cd .worktrees/<name>
   `write` / `edit` 的相对路径解析到主 checkout（CWD），会把改动写进 `main`——`future-os` 已踩多次。
   每个 `write`/`edit` 之后顺手 `git -C <本仓> status --short`，主 checkout 必须是空的
   （运行态文件 `state/*.json` 例外，见 [privacy-and-state.md](privacy-and-state.md) §3）。
+- **建树与进目录必须串在同一个 `&&` 上；换行串联的命令里前一步失败不会中止后面。**
+  `git worktree add` 会因分支正被另一个 worktree 占着而失败，紧跟着的 `cd <worktree>` 于是也失败、
+  静默停在主 checkout，后面的 `git merge` / `git commit` 就在**主 checkout** 里执行，
+  合并提交因此落到 `main`（或集成分支）上。所以写 `git worktree add … && cd …`，
+  或者 `test -d <worktree> && cd <worktree>`，并且在任何 `merge` / `commit` 之前
+  `git rev-parse --abbrev-ref HEAD` 确认自己真在任务分支上。真落错了：主 checkout 干净时
+  `git reset --hard origin/main` 即可复原，改动仍在任务分支上，**不要** 用它对脏树。
 
 
 
