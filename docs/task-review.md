@@ -159,3 +159,37 @@ state 重写一份（`digest(..., task=, runs=, state=)`，不必再联网），
 顺带一个会误导人的东西：`~/Library/Logs/DiagnosticReports/future_host-*.ips` 里的
 `SIGABRT` / `abort() called` 常常是**测试自己**——`future_host::tasks::tests::claims_a_run_and_dies_child`
 故意 abort 一个子进程来验崩溃恢复。看 faulting frame 里的符号名再下结论，别把测试当事故。
+
+### 7.2 第四种成因：常驻会话被历史撑满（压缩腾不出空间）
+
+症状与前三种都不同：状态 `failed`、输出 0 字，但**用时只有几百毫秒**——不是跑坏了，是根本没开始。
+error 全文形如：
+
+```
+context compaction budget exceeded: protected text and recent history need at least N tokens,
+but compacted history can use M
+```
+
+判据（两条一起看）：
+
+1. `future session status <id> --json` 的 `contextTokens / contextWindow` 已经很高、`queryCount` 有几十轮；
+2. 这个任务的 `sessionPolicy=existing` 且 `sessionRetention=keep`——**每轮共用一条会话**。
+
+于是任何一个"高频 interval + 共用会话"的任务，跑够几小时后都会累积到这个点，此后**一轮接一轮全部瞬败**，
+而且每一轮都会让扫描器报一条 high。
+
+**为什么改提示词没用**：压缩会把老历史摘要掉，但"保护文本 + 最近历史"本身就已经超过压缩能用的上限，
+空间腾不出来；此时加规则、删几行提示词都不会救，只会让触发更早。
+
+处置：
+
+```sh
+future session reset <id> --keep-last 2 --drop thinking,tool-calls,tool-results,attachments --yes
+future task run <id> --wait          # 真跑一轮验证，别只看下个周期是否成功
+```
+
+`reset` 会打印一条**无损备份**路径（整段历史可写回），先记下来再执行；重跑能把"诊断"和"补一轮产出"一起完成。
+
+长期只有两种稳态：让会话不跨轮累积（`--session-retention delete`，代价是过程不可复盘，见 §6），
+或者接受"撞了再重置"。**这属于用户对可见性的取舍，别自己替他改**——把实况、代价、
+默认动作写进 `reports/needs-you.md`，并按默认执行。
