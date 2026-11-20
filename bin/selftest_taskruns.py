@@ -310,6 +310,26 @@ def main() -> int:
                                state=st5, tasks=tasks5, say=said.append)
     check("reviewed accepts the task name too", rc_name == 0, f"rc={rc_name}")
 
+    # 12b. Every id on the line is reviewed. On 2026-11-21 I passed eight ids in one
+    # call, got a single "counter reset" line, and seven tasks stayed unreviewed —
+    # the same silent partial success as above, one level up: the command printed
+    # success and the ledger disagreed. A bad id in the middle must not swallow the
+    # ids after it, and the exit code must say something went wrong.
+    st6 = {"tasks": {"tsk_a": {"runsSinceReview": 3, "reviewPending": True},
+                     "tsk_b": {"runsSinceReview": 3, "reviewPending": True}}}
+    tasks6 = [{"id": "tsk_a", "name": "甲"}, {"id": "tsk_b", "name": "乙"}]
+    said6: list[str] = []
+    rc_many = mod.cmd_reviewed(["tsk_a", "tsk_nope", "tsk_b"],
+                               {"task_review_every_runs": 6},
+                               state=st6, tasks=tasks6, say=said6.append)
+    check("reviewed handles every id on the line",
+          st6["tasks"]["tsk_a"]["runsSinceReview"] == 0
+          and st6["tasks"]["tsk_b"]["runsSinceReview"] == 0,
+          f"a={st6['tasks']['tsk_a']['runsSinceReview']} b={st6['tasks']['tsk_b']['runsSinceReview']}")
+    check("an unknown id in the middle still fails the command", rc_many == 1, f"rc={rc_many}")
+    check("both resets are reported", sum("counter reset" in s for s in said6) == 2,
+          f"{said6}")
+
     # 13. the digest an event hands out must be current, and the summary must say
     # why the review is due. Both were wrong in the same way: they reported the
     # *previous* review's leftovers. Six stale events once pointed at digests that

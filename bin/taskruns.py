@@ -37,7 +37,7 @@ No model calls here; everything is the ledger plus a few `future task` reads.
   taskruns.py collect [--json] [--force]      # scan entry point: new events + state
   taskruns.py list [--json]                   # tasks with their run counters
   taskruns.py digest <task> [--runs N] [--out F] [--print]
-  taskruns.py reviewed <task>                 # close the loop: reset the counter
+  taskruns.py reviewed <task>...              # close the loop: reset the counters (all ids)
 """
 from __future__ import annotations
 
@@ -409,22 +409,28 @@ def cmd_reviewed(rest, cfg, state=None, tasks=None, why="", now_ms=None, say=pri
     if why:
         say(why)
         return 1
-    target = rest[0]
-    task, ambiguous = resolve_task(tasks, target)
-    if task is None:
-        known = ", ".join(f"{t.get('id')} ({t.get('name')})" for t in tasks) or "(none)"
-        if ambiguous:
-            say(f"ambiguous task id prefix {target!r}; it matches "
-                f"{', '.join(ambiguous)}. Give more characters or the full id.\n"
-                f"known tasks: {known}")
-            return 1
-        say(f"no task matching {target!r}; reviewed needs a real task id or name.\n"
-            f"known tasks: {known}")
-        return 1
-    tid = task["id"]
-    mark_reviewed(tid, state=state, now_ms=now_ms)
-    say(f"reviewed: {tid} (counter reset)")
-    return 0
+    # Every id on the command line is reviewed, not just the first one.
+    # 2026-11-21: passing eight ids printed one `counter reset` line and silently
+    # left seven tasks unreviewed — the caller read "reviewed" as success for all
+    # of them and the same events came back the next scan.
+    rc = 0
+    for target in rest:
+        task, ambiguous = resolve_task(tasks, target)
+        if task is None:
+            known = ", ".join(f"{t.get('id')} ({t.get('name')})" for t in tasks) or "(none)"
+            if ambiguous:
+                say(f"ambiguous task id prefix {target!r}; it matches "
+                    f"{', '.join(ambiguous)}. Give more characters or the full id.\n"
+                    f"known tasks: {known}")
+            else:
+                say(f"no task matching {target!r}; reviewed needs a real task id or name.\n"
+                    f"known tasks: {known}")
+            rc = 1
+            continue
+        tid = task["id"]
+        mark_reviewed(tid, state=state, now_ms=now_ms)
+        say(f"reviewed: {tid} (counter reset)")
+    return rc
 
 
 def _ref_key(text):
