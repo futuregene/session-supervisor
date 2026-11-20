@@ -485,3 +485,29 @@ Select-String -Path 'rel.txt'                      → 读的是 $PWD 下的那�
    （rc≠0 或数量在动，就说明 socket 还在被换）；
 3. `future task runs <task> --limit 1 --json`：**28 秒是死亡线**，跑过 28s 还没 `failed` 才叫活，
    等它 `completed` 再算修好。
+
+## A23. 重装二进制后重启 app，会把正在跑的长任务整轮打死：台账写 `interrupted`，没有崩溃报告
+
+**症状**：某个定时任务某轮 `status=failed`、`errorMessage=interrupted`、`resultSummary` 为空，
+`finishNote` 写「the tasks loop started and found this run still marked `running`: the process that
+claimed it is gone」。**与 A22 的区别**：只有**那一个任务**变红，扫描器全程 ok、其它任务照常
+`completed`，耗时也**不是 28s**——长跑类任务（采集、批量抓取）平时本来就要跑几小时。它那轮的
+会话末尾会明说「the Agent was interrupted after this shell call was issued and before its result
+was recorded」。
+
+**根因**：换掉二进制后重启 app，旧进程被杀 = 它持有的回合与其中的后台作业一起没了。台账里
+`running` 的那一行没有人再去收尾，于是下一轮 tasks loop 把它标成 `interrupted`。
+
+**怎么判（三条，缺一不要下结论）**：
+1. `ps -axo pid,lstart,command | grep -x -e '.*futureos'` 的 `lstart` 与失败时刻对得上；
+2. 那个二进制的 `ls -l` **mtime 就在同一分钟**（重装留下的痕迹）；
+3. shell 历史里能看到 `git pull` / `make install` / 启动 app 的**时间戳**落在这几分钟内，
+   而 `ls -t ~/Library/Logs/DiagnosticReports | grep -i future` **为空**（不是崩溃，是被杀）。
+
+**怎么处置**：不要改提示词（它不是任务的问题）。先看数据侧落了多少（按日期数条数、数备份文件），
+再 `future task run <task>` 重跑——采集类步骤本身**可续跑**（会话里会打印
+`resume: N symbol(s) already hold intraday` 之类）。台账里的计数要清：`state/taskruns.json` 里
+该任务的 `failureStreak` 若被这轮 `interrupted` 加了 1，手工归零。
+
+**怎么预防**：长跑类任务一轮动辄几小时，**重启前先看** `future task runs <task> --limit 1`；
+真要重启，挑它不在跑的时候，或先 `future task disable <task>`、重启后 `enable`。
