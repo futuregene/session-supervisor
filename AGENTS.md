@@ -102,8 +102,22 @@
 
 `python3 bin/rescue_commits.py --repo <仓>` 把「分支尖端不在任何远端分支上」的本地提交列出来。
 **有 `would push` 先别急着 `--push`**：那个判据只问"尖端在不在某个远端分支上"，而 **squash 合并会换掉
-sha、把补丁留在主干**，于是**已合入的分支被整条报成待抢救**。先逐条 `git cherry origin/main <branch>`：
-出 `-` 的＝同一补丁已在主干（**只删分支，不推**）；出 `+` 的才推，并且**显式写 `--remote <那个远端>`**
+sha、把补丁留在主干**，于是**已合入的分支被整条报成待抢救**。先逐条判"内容在不在主干"——**不要用 `git cherry` 判**：
+它的 patch-id 按**每个提交**算，squash 会把 N 个提交压成一个补丁，于是**多提交分支全出 `+`**，
+哪怕内容早在主干里——反例是实测过的：内容已完整在主干的分支，`git cherry` 仍逐个报 `+`，
+而"把它并进 main"得到的就是 main 自己的树（本次实测的仓、分支与日期记在本部署记忆里）。
+判据换成**合并树是否等于主干树**：
+
+```sh
+mt=$(git rev-parse origin/main^{tree})
+[ "$(git merge-tree --write-tree origin/main <branch> | head -1)" = "$mt" ] \
+  && echo contained || echo differs
+```
+
+`contained` ＝内容已全在主干（**只删分支，不推**）；`differs` **也不等于**有未合入的工作——
+陈旧分支并回主干会把主干早已删掉/改写的旧内容带回来，同样报 `differs`。所以 `differs` 只算"待判定"，
+要么看它对应的 PR 记录，要么当只读调研交给子会话，别据此 push、更别据此删。真要推一个确属未合入的分支，
+**显式写 `--remote <那个远端>`**
 ——脚本默认取 `git remote` 的第一个，那是字母序，通常不是上游追踪的那个（权威是 `git branch -vv`
 的 upstream；`git remote -v | head -2` 更不是清单）。不带 `--remote` 的 `--push` 会把一堆陈旧分支推到镜像上。
 **会话收尾会删 worktree，本地往往是唯一副本**——已有提交一度只剩悬空对象、有固件分支只在本机却已刷进板子
