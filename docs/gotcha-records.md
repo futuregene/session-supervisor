@@ -66,6 +66,19 @@
   才从那个 sha 切分支补推（`git worktree add -b rescue/<name> origin/dev-<user>` + `git cherry-pick <sha>`）。
   **不要**因为 `branch --contains` 为空就判定"没丢"——内容可能在、提交可能不在，这两件事要分开核。
 
+- **E8 的第三种形态：为了"反证"临时改过的文件，正暴露在别的回合的收尾动作之下**。
+  要给某个断言喂坏输入（"改回去它会不会红"），最省事的做法是在**共享 checkout** 里改一行、
+  跑测试、再改回来。但那个 checkout 的 `git status` 是**所有回合共用**的：同一时刻另一个回合
+  可能正按"收尾按 `git status` 决定是否 commit"在动它——它会把你的临时改动一起提交，
+  或者 `git reset --hard` / `merge` 把你的改动抹掉而测试还在读旧二进制。
+  实测：一次反证测试因编译超时被工具中断，**文件在共享 checkout 里保持被改状态两分多钟**
+  （之后靠 `trap … EXIT` 才复原），而那段时间正好是该仓的定时巡检轮次。
+  对策：① 反证用**独立 worktree**（`git worktree add /tmp/mut <sha>`），或用
+  `CARGO_TARGET_DIR` / 副本目录，**不碰共享 checkout**；② 非要在共享 checkout 上做，
+  命令里必须带 `trap 'restore' EXIT INT TERM` 且**先判"这行改动是不是唯一"**
+  （`git status --short <file>` 必须为空才开始）；③ 事后核一次 `git status --short <file>` 与
+  `git diff`，比"我记得改回来了"可信。
+
 ### E12 `git rm --cached` 只改**索引**，但合并会在**别的 checkout 删掉文件**
 - **成因**：提交说的是"这些路径不存在"，合到别的 checkout 时那里的工作副本就被删了。
 - **对策**：移出 git 时**要么在主 checkout 原地做**，**要么合并后立刻从父提交恢复**（`git show <旧提交>:<path> > <path>`，
