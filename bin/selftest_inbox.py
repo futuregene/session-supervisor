@@ -12,6 +12,7 @@ folded event must land in `inbox/handled.jsonl` with `foldedInto` naming its
 survivor.
 """
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -127,6 +128,25 @@ check("ack-all retires everything",
       [json.loads(ln)["id"] for ln in open(p, encoding="utf-8") if ln.strip()], [])
 check("and appends only what it moved",
       len(open(h, encoding="utf-8").read().strip().splitlines()), 3)
+shutil.rmtree(d, ignore_errors=True)
+
+print("an ack for an id that is not in pending fails loudly instead of saying 'acked 0'")
+d = tempfile.mkdtemp(prefix="selftest-inbox-ack-")
+p = os.path.join(d, "pending.jsonl")
+h = os.path.join(d, "handled.jsonl")
+with open(p, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(ev("b1", "awaiting_user", "s1", 1000)) + "\n")
+out, err = io.StringIO(), io.StringIO()
+rc = inbox.cmd_ack(["nope-not-here"], pending_path=p, handled_path=h, out=out, err=err)
+check("a stale id exits non-zero", rc, 1)
+check("and says which id was not found", "nope-not-here" in err.getvalue(), True)
+check("the live event is untouched",
+      [json.loads(ln)["id"] for ln in open(p, encoding="utf-8") if ln.strip()], ["b1"])
+check("nothing was written into handled.jsonl", os.path.exists(h), False)
+rc = inbox.cmd_ack(["b1"], pending_path=p, handled_path=h, out=io.StringIO(), err=io.StringIO())
+check("a real id still exits zero", rc, 0)
+check("and retires it",
+      [json.loads(ln)["id"] for ln in open(p, encoding="utf-8") if ln.strip()], [])
 shutil.rmtree(d, ignore_errors=True)
 
 print()

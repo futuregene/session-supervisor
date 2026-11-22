@@ -192,6 +192,32 @@ def ack(ids, pending_path=PENDING, handled_path=HANDLED, all_rows=False, now_ms=
     return moved, kept
 
 
+def cmd_ack(rest, pending_path=PENDING, handled_path=HANDLED, all_rows=False,
+            out=None, err=None):
+    """Retire the ids named on the command line; return an exit code.
+
+    An id that matches nothing used to be indistinguishable from success: the output
+    was still `acked 0, N still pending` and the exit code stayed 0, so an event that
+    never left pending.jsonl looked retired. It stays on the card, gets re-processed
+    on the next wake, and the only trace is a count the reader skims past. Anything
+    not found is now named on stderr and the exit code becomes 1.
+    """
+    out = out if out is not None else sys.stdout
+    err = err if err is not None else sys.stderr
+    ids = set() if all_rows else set(a for a in rest if not a.startswith("-"))
+    moved, kept = ack(ids, pending_path=pending_path, handled_path=handled_path,
+                      all_rows=all_rows)
+    print(f"acked {len(moved)}, {len(kept)} still pending", file=out)
+    went = {e.get("id") for e in moved}
+    missing = sorted(i for i in ids if i not in went)
+    if missing:
+        print("ack: no pending event with id " + ", ".join(missing), file=err)
+        print("ack: NOT retired — a collect() may have re-written it under a different "
+              "id, or it was already acked", file=err)
+        return 1
+    return 0
+
+
 def main(argv):
     if not argv:
         print(__doc__)
@@ -249,10 +275,7 @@ def main(argv):
         return 0
 
     if cmd in ("ack", "ack-all"):
-        ids = set() if cmd == "ack-all" else set(a for a in rest if not a.startswith("-"))
-        moved, kept = ack(ids, all_rows=(cmd == "ack-all"))
-        print(f"acked {len(moved)}, {len(kept)} still pending")
-        return 0
+        return cmd_ack(rest, all_rows=(cmd == "ack-all"))
 
     print(__doc__)
     return 2
