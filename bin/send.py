@@ -638,6 +638,7 @@ def main_new(argv):
     name = parse_opt(argv, "--name")
     note = parse_opt(argv, "--note")
     accept = parse_opt(argv, "--accept")
+    intent = parse_opt(argv, "--intent")
     # Refused before anything exists: `--new` is the write that costs the most (a new
     # session starts running), so the class is checked before `session new`. A dry run
     # reports the same verdict from `dry_run_new` instead of returning here.
@@ -650,7 +651,8 @@ def main_new(argv):
     # body file whenever it was written before it (found while dispatching the
     # first tracked session, 2026-10-25).
     known = {"--new", "--cwd", repo_cwd, "--name", name, "--note", note,
-             "--accept", accept, ACTION_FLAG, opt_value(argv, ACTION_FLAG) or "",
+             "--accept", accept, "--intent", intent or "",
+             ACTION_FLAG, opt_value(argv, ACTION_FLAG) or "",
              "--event", opt_value(argv, "--event") or ""}
     positional = [a for a in argv if a not in known and not a.startswith("--")]
     if not positional:
@@ -683,6 +685,8 @@ def main_new(argv):
     forwarded = [sid, text_file]
     if note:
         forwarded += ["--note", note]
+    if intent:
+        forwarded += ["--intent", intent]
     if "--force" in argv:
         forwarded.append("--force")
     if "--wait" in argv:

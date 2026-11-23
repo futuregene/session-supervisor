@@ -508,6 +508,39 @@ with tempfile.TemporaryDirectory() as dispatch_home:
 dispatch_registry.PATH = saved_dispatch_path
 os.unlink(feature_file)
 
+print("--new --intent: the value is not the body, and it survives the forward")
+# Regression, 2026-11-24: `send.py --new --cwd ~/trade-os --accept "…" --intent act
+# order.md` crashed with FileNotFoundError('act') — `main_new`'s hand-built `known`
+# set listed every value flag except `--intent`, so its value stayed in `positional`
+# and became the body file (the very trap that comment above describes, reopened by
+# a flag added later). It also built `forwarded` without `--intent`, so even when no
+# file was named `act` the intent was dropped silently and the awareness gate judged
+# the message on the default. Pin both halves: the body is the work order, and the
+# intent reaches `frame()`.
+with tempfile.TemporaryDirectory() as intent_home:
+    order_file = os.path.join(intent_home, "order.md")
+    with open(order_file, "w", encoding="utf-8") as fh:
+        fh.write("把 DFII10 加进宏观目录\n")
+    with_recorder(False, info_missing=True)
+    seen_intents = []
+    real_frame = send.frame
+
+    def spy_frame(text, sid, note="", intent=None):
+        seen_intents.append(intent)
+        return real_frame(text, sid, note, intent)
+
+    send.frame = spy_frame
+    try:
+        rc = run_main(["--new", "--intent", "act", "--cwd", tempfile.gettempdir(),
+                       "--name", "宏观目录", order_file])
+    finally:
+        send.frame = real_frame
+    check("--intent after --new still sends", rc, 0)
+    body = open(os.path.join(send.WATCH, "state", "relay-out.txt"), encoding="utf-8").read()
+    check("the body is the work order, not the intent value", "DFII10" in body, True)
+    check("and the intent value is not in the body", "act\n" not in body.split("\n")[0], True)
+    check("the intent reaches frame()", seen_intents, ["act"])
+
 print("delivery is verified, not assumed")
 # Regression (2026-10-21). The relay used to be `bash -c "timeout … $(cat …)"` and
 # `main()` printed `sent` unconditionally, after clearing the deferred queue. Two

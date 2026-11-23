@@ -227,3 +227,18 @@ add/add 同样的行必然冲突，最后是我那条**改成纯核验**才算�
   发成功后 `send.py` 自己删行，那时文件才可删。
 - **为什么值得记**：清理脚本与发送队列**共享同一批临时文件**，名字都是 `tmp-*`、语义却相反——一边是"用完就删"，
   一边是"还欠着、别动"。这类冲突不会报错，只会让一条已经排好的消息静默消失。
+
+## 带值的 flag 是「后来加」的那一个最会漏
+
+- **坑**：`send.py --new … --intent act order.md` 直接崩 `FileNotFoundError: 'act'`。
+  根因不在 `--intent`，而在 `main_new()` 手写的 `known` 集合：它逐个列出"带值、要从 positional 里挖掉"
+  的 flag，`--intent` 是后来才加进 `VALUE_FLAGS` 的，`known` 没跟上 ⇒ 它的值留在 `positional`
+  里、被当成正文文件。同一处注释本来就写着这个坑（`--accept` 早先就踩过一次），
+  可**注释挡不住下一次加 flag**。同时 `forwarded` 也没转发 `--intent`，所以即使没撞上文件名，
+  intent 会被静默丢掉、由 `frame()` 按默认判定——一条本该是 `act` 的转达会被当成只知悉。
+- **判据**：任何「手写 flag 清单」的地方（`known` / `forwarded` / `strict_argv` 的白名单），
+  加 flag 时三处一起改；更稳的是别手写——`VALUE_FLAGS` 已经是那份清单，让它推导 `known`。
+  现在的断言在 `bin/selftest_send.py`（`--new --intent:` 那一段）：把 `known` 里的 `--intent` 删掉，
+  它会以 `FileNotFoundError: 'act'` 红（实测 exit 1）。
+- **为什么值得记**：这是"白名单漏一项"的典型形态——**不报错、不显眼**，直到某天值恰好不是文件路径
+  才崩，而在此之前它已经静默地降低了好几轮转达的强度。
