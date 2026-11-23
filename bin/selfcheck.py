@@ -400,6 +400,20 @@ def check_prune_selftest() -> tuple[bool, str]:
     tail = (p.stdout or "").strip().splitlines()
     return p.returncode == 0, (tail[-1] if tail else f"exit {p.returncode}")
 
+def check_rescue_selftest() -> tuple[bool, str]:
+    """`rescue_commits.py` must call a squash-merged branch "already there".
+
+    Its report is read as "these branches would be lost if this machine died", so a
+    false positive is not noise — 27 of them buried the one real case. The judgement
+    is content-containment now, not ancestry, and `selftest_rescue.py` pins both
+    scenarios (squash-merged ⇒ not offered; really unmerged ⇒ offered) with the
+    ancestry precondition asserted, so the squash half cannot pass by accident.
+    """
+    p = run([sys.executable, os.path.join(ROOT, "bin", "selftest_rescue.py")])
+    tail = (p.stdout or "").strip().splitlines()
+    return p.returncode == 0, (tail[-1] if tail else f"exit {p.returncode}")
+
+
 def check_lock_selftest() -> tuple[bool, str]:
     """The supervisor's single-flight lock has to actually exclude.
 
@@ -985,6 +999,7 @@ CHECKS = [
     ("trigger selftest", check_trigger_selftest),
     ("roll selftest", check_roll_selftest),
     ("lock selftest", check_lock_selftest),
+    ("rescue selftest", check_rescue_selftest),
     ("prune selftest", check_prune_selftest),
     ("liveness selftest", check_liveness_selftest),
     ("ensure-append selftest", check_ensure_append_selftest),
