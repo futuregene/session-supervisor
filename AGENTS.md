@@ -81,24 +81,45 @@
 > 只数条数），那句话只在我某次唤醒读到它时才成立。所以写下一个带日期的默认＝许诺一次我亲自执行的
 > 行动，到期没做就是又一条"写了当已办"。**每个唤醒现算一遍过期的，而且要从条目正文里算**：
 > 日期几乎都写在正文（"我的默认（沉默到期 …）"），标题行基本不带，所以 `grep '^### '` 恒为空——
-> **空结果不是"没有过期"**，那正是"校验器对着空输入说通过"这一类。**别用肉眼取日期**——先剥掉
-> `~~…~~`，再取每个"沉默到期"后 40 字内的第一个日期，只打印早于今天的。整段粘进 shell（在仓库根跑）：
+> **空结果不是"没有过期"**，那正是"校验器对着空输入说通过"这一类。**别用肉眼取日期，也别只比日期**：
+> 只比"日期早于今天"会把**当天 08:30 到期的**读成"还没到期"（要到第二天才打印），于是 22:5x 那种唤醒
+> 拿到的"0 行"是**假绿**。按 `datetime.now()` 比：带时刻的按时刻，不带时刻的算到当日 24:00。
+> 同一段还要报**第二类**：条目正文里根本没有"沉默到期"的——它们不是"没有到期"，是**没登记到期**，
+> 永远不会进这个扫描、也永远不会被谁结清。脚本打印这类条目的条数与最老三条，当作待补/待关的队列。
+> 整段粘进 shell（在仓库根跑）：
 
 ```sh
 python3 -c '
 import re, datetime
-today = datetime.date.today().isoformat()
+now = datetime.datetime.now()
 for i, line in enumerate(open("reports/needs-you.md"), 1):
     text = re.sub(r"~~.*?~~", "", line)
     for m in re.finditer("沉默到期", text):
-        d = re.search(r"\d{4}-\d{2}-\d{2}", text[m.end():m.end() + 40])
-        if d and d.group() < today:
-            print(f"{i}: {d.group()}  {line.strip()[:60]}")
+        seg = text[m.end():m.end() + 40]
+        stamp = re.search(r"\d{4}-\d{2}-\d{2}(?:T| )\d{2}:\d{2}", seg)
+        if stamp:
+            due = datetime.datetime.strptime(stamp.group(0).replace("T", " "), "%Y-%m-%d %H:%M")
+        else:
+            stamp = re.search(r"\d{4}-\d{2}-\d{2}", seg)
+            if not stamp:
+                continue
+            due = datetime.datetime.strptime(stamp.group(0), "%Y-%m-%d") + datetime.timedelta(days=1)
+        if due < now:
+            print(f"EXPIRED {i}: {stamp.group(0)}  {line.strip()[:60]}")
+miss = []
+for b in re.split(r"(?m)^### ", open("reports/needs-you.md").read())[1:]:
+    live = re.sub(r"~~.*?~~", "", b)
+    if "沉默到期" in live or "结清" in live:
+        continue
+    miss.append(b.split("\n", 1)[0][:52])
+if miss:
+    print(f"NO-DEFAULT {len(miss)} (最老 3 条): " + " | ".join(miss[:3]))
 '
 ```
 
-> **它一行都没打印**才是"没有过期"；打印几行就结清几行，一行都结清不了就先结清 3 行并在 journal
-> 里写明余数——**不要整批顺延**。
+> **两段都空**才是"没有过期"；EXPIRED 打印几行就结清几行，一行都结清不了就先结清 3 行并在 journal
+> 里写明余数——**不要整批顺延**。NO-DEFAULT 每次只挑最老的 3 条：要么补一句"沉默到期 <日期>"，
+> 要么就地划掉；**不要为凑数编日期**，也别一次性补齐——那只会让下一轮多出一批假默认。
 > 结清时就地写成 `~~原默认…~~ → 已按默认结清 <日期>`，让下一条排除是机械的而非凭印象。
 > 处置完原地改写那一句；处置不了就改日期并写清还缺什么。
 > **结论要连命令一起贴进 journal**：只写"现算过"的话，下一轮无从复核，同一件事会被重新推导出另一个数。
