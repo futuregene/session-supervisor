@@ -84,22 +84,33 @@ EXIT_ACTION = 6
 
 
 def event_action(event_id):
-    """The `action_class` the inbox recorded for that event; None when it is not there."""
+    """(found, action_class) for that event.
+
+    `found` is False when the inbox holds no such row; `action_class` is None when the row
+    exists but carries no `detail.action_class`. The two are different answers and the caller
+    must not report the second as the first: an event without the field is *there*, and
+    saying it is missing sends the operator hunting for a row they are already looking at.
+    """
     import inbox
     for path in (inbox.PENDING, inbox.HANDLED):
         for row in inbox.read_lines(path):
             if row.get("id") == event_id:
-                return (row.get("detail") or {}).get("action_class")
-    return None
+                return True, (row.get("detail") or {}).get("action_class")
+    return False, None
 
 
 def action_refusal(action, event_id=None):
     """One sentence when this call may not open work; None when it may (see send.py)."""
     if event_id:
-        recorded = event_action(event_id)
-        if recorded is None:
+        found, recorded = event_action(event_id)
+        if not found:
             return (f"refused: --event {event_id} is in neither the pending nor the handled "
                     f"inbox, so its action_class cannot be checked (exit {EXIT_ACTION}, "
+                    "nothing written)")
+        if recorded is None:
+            return (f"refused: --event {event_id} is in the inbox but records no "
+                    f"detail.action_class, so the gate cannot be checked; if you judged it "
+                    f"yourself, pass --action-class explicitly (exit {EXIT_ACTION}, "
                     "nothing written)")
         if action is not None and action != recorded:
             return (f"refused: --action-class {action!r} contradicts the event record "
