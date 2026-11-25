@@ -67,6 +67,10 @@
    > （时间带 `+0800`）→ 推完记 journal。细节 `POLICY.md` §A.14。
 6. **收尾** — 动作一行进 `journal/YYYY-MM-DD.md`（带会话 id）；**替他做的决策**另写一条进
    `reports/decisions/YYYY-MM-DD.md`（做了什么 / 依据 / 怎么回退）→ `python3 bin/inbox.py ack <event-id> …`
+   > **这两份一律追加，绝不用 `write` 覆盖**（`journal/` `reports/` 不进 git、APFS 数据卷无快照，覆盖即永久丢失）：
+   > 用 `cat >> … <<'EOF'` 或 `edit` 在末尾续写；同一天的第二条起按 `## N.` 续号，不要重排已有小节。
+   > 写之前先 `ls reports/decisions/ | grep "$(date +%F)"` —— 文件已存在就追加。
+   > 已发生三次覆盖（2026-11-25 一天内两次；其中一次冲掉当天 §1–§6 且不可恢复）。
    （只 ack 真处理过的）→ `python3 bin/lock.py release` → `git status --short`，有改动就走 worktree + PR。
 
 ## 回复怎么写
