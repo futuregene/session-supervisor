@@ -124,6 +124,25 @@
   而是口径不同（会话累计 vs 可重建的 per-run 明细）。**报数字时必须说明用的是哪个。**
 - **恢复**：per-run 明细可从 agent 的 session 备份里重建。
 
+### D20b `session reset` 报"失败"时先别判它卡住：`content_operations` 是**租约表**，空表是常态
+- **表现**：对一个大会话跑 `future session reset <id> --keep-last <n> --yes`，CLI 可能被调用方超时掐断，
+  或返回 `Timeout expired`；之后每次再试只回 `session history reset is in progress`。
+  这时很容易写成"标志位粘住了，只有重启 agent 服务能清"。**这个推论是错的**：按它去让用户重启应用，
+  而那次重置其实已经落地——`contextTokens` 从 80 万级降到 16 万级，`isStreaming=false`、`journalFailure=null`。
+- **成因**：写入在 **agent 服务进程里**完成，不在那条被你掐掉的 CLI 里；历史备份也由它写，
+  几十 MB 的备份要写到小时量级。所以"CLI 已经死了"不证明"操作已经停了"。
+- **为什么当时那三条观测是空的**：`content_operations` 只有
+  `operation_id / session_id / owner_prefix / expected_revision / kind` 五列、**没有时间戳**，
+  且空闲时整表 `select count(*)` 就是 0——它是"进行中的租约"，完成即删。
+  于是"没有 `kind='reset'` 的行"在**成功之后**同样成立：这个观测对"没开始/进行中/已完成"给同一个答案，
+  本来就不能当判据。`pgrep future` 同理看不见它（真正的写在服务进程里）。
+- **正确做法**：① 发起前给足超时（`timeout 540`），别用会让它被掐断的短超时；
+  ② 掐断后**不要重发**，用条件等待读会话自己的读数：
+  `timeout 540 sh -c 'until [ "$(future session status <id> --json | jq -r .contextTokens)" -lt <阈值> ]; do sleep 10; done'`；
+  ③ 要判"真卡住"必须给一个**成功之后不会同时成立**的观测（例如远超预期时长仍回 `reset in progress`，
+  且备份文件大小不再增长）；④ 在拿到这种观测之前，写给用户的只能到"还在跑、未判定"——
+  "卡住了 / 需要你重启"是另一个结论，代价完全不同（重启会打断所有在跑的会话）。
+
 ### D25 屏幕锁着时 `git push` / `gh` 会**无限期挂住**（不是慢，是在等一个不会出现的钥匙串弹窗）
 - **判别**：网络正常（`curl https://github.com` 秒回），但 git/gh 无输出直到超时；
   `security show-keychain-info` 回 `User interaction is not allowed` ⇒ **不是仓库问题**。
