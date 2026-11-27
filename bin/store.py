@@ -68,6 +68,7 @@ import argparse
 import atexit
 import json
 import os
+import atomicio  # noqa: E402  (bin/ is on sys.path)
 import shutil
 import sqlite3
 import sys
@@ -151,7 +152,7 @@ def _read_jsonl(path):
 
 def _write_json(path, obj, indent=1, sort_keys=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = atomicio.unique_tmp(path)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, ensure_ascii=False, indent=indent, sort_keys=sort_keys)
     os.replace(tmp, path)
@@ -159,7 +160,7 @@ def _write_json(path, obj, indent=1, sort_keys=False):
 
 def _write_jsonl(path, rows):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = atomicio.unique_tmp(path)
     with open(tmp, "w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")

@@ -986,6 +986,41 @@ def dedupe_matches_recorded_history():
           f"disagreement(s)")
 
 
+
+def unique_temp_names():
+    """Two writers of one file must not share a temporary name.
+
+    Measured 2026-11-27 (CI on PR #536): scan + the wake turn + taskruns writing
+    `state/taskruns.json` at once made one of them exit 1 with FileNotFoundError
+    on `os.replace` — both had written the same `<path>.tmp` and the first rename
+    consumed it. This check goes red as soon as the temporary name stops being
+    per-writer.
+    """
+    import atomicio
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        target = os.path.join(d, "state.json")
+        a = atomicio.unique_tmp(target)
+        b = atomicio.unique_tmp(target)
+        try:
+            assert a != b, f"two writers share one temporary name: {a}"
+            assert os.path.dirname(a) == os.path.dirname(os.path.abspath(target)), a
+            assert os.path.dirname(b) == os.path.dirname(os.path.abspath(target)), b
+            for path, body in ((a, '{"who": 1}'), (b, '{"who": 2}')):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            # Either order works: neither replace can lose its own temporary.
+            os.replace(a, target)
+            os.replace(b, target + ".second")
+            with open(target + ".second", encoding="utf-8") as fh:
+                assert fh.read() == '{"who": 2}', "the second writer's payload is gone"
+        finally:
+            for leftover in (a, b):
+                if os.path.exists(leftover):
+                    os.unlink(leftover)
+    print("ok    every writer gets its own temporary name")
+
+
 def main(argv):
     quick = "--quick" in argv
     t0 = time.time()
@@ -997,6 +1032,8 @@ def main(argv):
     concurrency()
     print("== 3b. concurrency (the three real modules)")
     live_concurrency()
+    print("== 3c. temporary names are per-writer")
+    unique_temp_names()
     print("== 4. write amplification")
     write_amplification()
     print("== 5. per-module mirror round-trip")

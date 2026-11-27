@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import atomicio  # noqa: E402  (bin/ is on sys.path)
 import subprocess
 import sys
 import time
@@ -70,7 +71,7 @@ def load(path, default):
 
 
 def save(path, obj):
-    tmp = path + ".tmp"
+    tmp = atomicio.unique_tmp(path)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, ensure_ascii=False, indent=1)
     os.replace(tmp, path)
@@ -180,7 +181,7 @@ def write_report(state: dict, healthy: bool) -> None:
             f"对症的修法：{_diagnose(state.get('error', ''))}",
             "",
         ]
-    tmp = REPORT + ".tmp"
+    tmp = atomicio.unique_tmp(REPORT)
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
     os.replace(tmp, REPORT)

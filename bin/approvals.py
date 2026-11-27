@@ -25,6 +25,7 @@ import time
 # Locating `future`/`python3`: discovery, not a hardcoded Homebrew path (see toolpath.py).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from toolpath import future_exe, tool_path, config_path  # noqa: E402
+import atomicio  # noqa: E402  (bin/ is on sys.path)
 
 WATCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG_PATH = config_path()
@@ -135,7 +136,7 @@ def save_cache(cache):
     try:
         store.mirror_at("approvals", store.write_approval_cache, CACHE, "approval_cache", cache)
         os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-        tmp = CACHE + ".tmp"
+        tmp = atomicio.unique_tmp(CACHE)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(cache, fh, ensure_ascii=False, sort_keys=True)
         os.replace(tmp, CACHE)

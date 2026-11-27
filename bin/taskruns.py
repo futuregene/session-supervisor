@@ -51,6 +51,7 @@ import time
 WATCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from toolpath import tool_path, config_path  # noqa: E402
+import atomicio  # noqa: E402  (bin/ is on sys.path)
 
 CFG_PATH = config_path()
 STATE_PATH = os.path.join(WATCH, "state", "taskruns.json")
@@ -104,7 +105,7 @@ def load_json(path, default):
 def save_json(path, obj):
     store.mirror_at("taskruns", store.write_taskruns, path, "taskruns", obj)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = atomicio.unique_tmp(path)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, ensure_ascii=False, indent=1)
     os.replace(tmp, path)
@@ -656,7 +657,7 @@ def digest(task_ref, cfg=None, runs_n=None, out=None, do_print=False,
     text = "\n".join(L) + "\n"
     path = out or os.path.join(DIGEST_DIR, f"{tid}.md")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = atomicio.unique_tmp(path)
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text)
     os.replace(tmp, path)

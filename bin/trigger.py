@@ -58,6 +58,7 @@ What it does NOT do: decide whether the work should happen, or hold a turn to it
 import hashlib
 import json
 import os
+import atomicio  # noqa: E402  (bin/ is on sys.path)
 import re
 import sys
 import time
@@ -255,7 +256,7 @@ def write_body(digest, payload, body_dir=None):
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, digest[:16] + ".json")
     if not os.path.exists(path):
-        tmp = path + ".tmp"
+        tmp = atomicio.unique_tmp(path)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=1)
             fh.write("\n")

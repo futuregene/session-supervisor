@@ -46,6 +46,7 @@ import store  # noqa: E402
 # Locating `future`/`python3`: discovery, not a hardcoded Homebrew path (see toolpath.py).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from toolpath import future_exe, tool_path, config_path  # noqa: E402
+import atomicio  # noqa: E402  (bin/ is on sys.path)
 CFG_PATH = config_path()
 STATE_PATH = os.path.join(WATCH, "state", "state.json")
 HEALTH_PATH = os.path.join(WATCH, "state", "health.json")
@@ -117,7 +118,7 @@ def load_json(path, default):
 
 def save_json(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = atomicio.unique_tmp(path)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, ensure_ascii=False, indent=1)
     os.replace(tmp, path)

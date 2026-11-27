@@ -69,6 +69,7 @@ WATCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Locating `life-search` and `python3`: discovery, not one machine's paths.
 from toolpath import tool_path  # noqa: E402
+import atomicio  # noqa: E402  (bin/ is on sys.path)
 
 STATE_PATH = os.path.join(WATCH, "state", "service-probe.json")
 PENDING_PATH = os.path.join(WATCH, "inbox", "pending.jsonl")
@@ -167,7 +168,7 @@ def load_state(path=None):
 def save_state(state, path=None):
     path = os.fspath(path or STATE_PATH)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = atomicio.unique_tmp(path)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, ensure_ascii=False, indent=1, sort_keys=True)
         fh.write("\n")

@@ -9,6 +9,7 @@
 """
 import json
 import os
+import atomicio  # noqa: E402  (bin/ is on sys.path)
 import sys
 import time
 
@@ -152,7 +153,7 @@ def apply_fold(pending_path=PENDING, handled_path=HANDLED, kinds=FOLD_KINDS,
 
 def write_lines(path, rows):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = atomicio.unique_tmp(path)
     with open(tmp, "w", encoding="utf-8") as fh:
         for r in rows:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
