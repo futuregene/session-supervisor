@@ -82,6 +82,13 @@ HEALTH_TIMEOUT = 1.0  # a local /health answers in ms (measured 4 ms); down is d
                      # The budget is HEALTH + STATS <= TOTAL_BUDGET, so the stats
                      # probe gets the room instead — it is the one that runs a CLI.
 STATS_TIMEOUT = 4.0
+#: Measured on this machine: `life-search stats` reads 0.4-2.5 s warm, and steps
+#: over 4 s whenever a build, a test binary or a model run holds the box (2026-11-27
+#: 22:47 and 23:05 both fired at load 8-16 on 32 cpu(s); the same call read
+#: 0.37-2.7 s seconds later). Two *probes* five minutes apart are not independent
+#: samples - the load that slowed one is still there for the next - so a flaky
+#: signature gets one immediate second look before it counts as news.
+STATS_RETRY_PAUSE = 2.0
 #: The second look at a timed-out /health: a connect to a closed local port needs
 #: ~2.0 s on Windows before it is refused (see `port_state`). Only the failure path
 #: pays it — a healthy answer arrives in 4 ms.
@@ -109,7 +116,7 @@ def machine_load():
         load1 = 0.0
     return float(load1 or 0.0), int(os.cpu_count() or 0)
 #: One probe may never hold up the 30 s scan (the brief's red line).
-TOTAL_BUDGET = 5.0
+TOTAL_BUDGET = 12.0
 #: Same failure signature reported at most this often (config can override).
 REPORT_GAP_SECONDS = 180 * 60
 #: How often a probe actually probes. ~2.5 s per `life-search stats`, so a 30 s
@@ -483,7 +490,8 @@ def build_event(sig, crit, health, stats, ts):
 
 def probe(now=None, report_gap_seconds=REPORT_GAP_SECONDS, probe_gap_seconds=PROBE_GAP_SECONDS,
           health_url=None, cli="auto", state_path=None, pending_path=None,
-          health_fn=None, stats_fn=None, budget=TOTAL_BUDGET, load_fn=None):
+          health_fn=None, stats_fn=None, budget=TOTAL_BUDGET, load_fn=None,
+          sleep_fn=None):
     """Probe once. Writes at most one event; returns what it found.
 
     Returns one of:
@@ -519,12 +527,30 @@ def probe(now=None, report_gap_seconds=REPORT_GAP_SECONDS, probe_gap_seconds=PRO
     else:
         stats = run_stats(cli, timeout=max(0.2, min(STATS_TIMEOUT, deadline - time.monotonic())))
 
+    retry_recovered = False
+    if stats.get("state") == "failed" and stats.get("signature") in FLAKY_SIGS:
+        # One immediate re-read before a slow call counts as anything: see
+        # STATS_RETRY_PAUSE. Only the room left in the budget is spent on it.
+        room = deadline - time.monotonic()
+        if room >= STATS_RETRY_PAUSE + 0.2:
+            (sleep_fn or time.sleep)(min(STATS_RETRY_PAUSE, room / 2))
+            if stats_fn is not None:
+                again = stats_fn()
+            else:
+                again = run_stats(cli, timeout=max(
+                    0.2, min(STATS_TIMEOUT, deadline - time.monotonic())))
+            if again.get("state") == "ok":
+                stats = again
+                retry_recovered = True
+
     crit = criteria(health, stats)
     sig = signature_of(crit)
     out = {"probedAt": now_iso(now), "signature": sig, "criteria": crit,
            "health": health, "index": stats.get("parsed") or {},
            "statsState": stats.get("state"), "emitted": [], "suppressed": False,
            "recovered": []}
+    if retry_recovered:
+        out["statsRetryRecovered"] = True
 
     state["lastProbeTs"] = now
     state["lastResult"] = {

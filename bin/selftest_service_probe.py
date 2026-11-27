@@ -289,9 +289,34 @@ def main() -> int:
     check("a refused connection is classified as embed-refused",
           real["state"] == "failed" and real["signature"] == "embed-refused", f"{real}")
 
-    check("one probe cannot outrun the 5 s the scan can spare",
-          SP.HEALTH_TIMEOUT + SP.STATS_TIMEOUT <= SP.TOTAL_BUDGET,
-          f"{SP.HEALTH_TIMEOUT}+{SP.STATS_TIMEOUT} > {SP.TOTAL_BUDGET}")
+    check("one probe cannot outrun the budget the scan can spare",
+          SP.HEALTH_TIMEOUT + SP.STATS_TIMEOUT + SP.STATS_RETRY_PAUSE + SP.STATS_TIMEOUT
+          <= SP.TOTAL_BUDGET,
+          f"{SP.HEALTH_TIMEOUT}+2*{SP.STATS_TIMEOUT}+{SP.STATS_RETRY_PAUSE} > {SP.TOTAL_BUDGET}")
+
+    # A slow first read that the immediate second look contradicts is "busy", not
+    # "broken" (measured 2026-11-27 22:47/23:05: >4 s, then 0.4-2.7 s seconds
+    # later). Reverting the second look turns this case red.
+    SLOW = {"state": "failed", "signature": "stats-timeout", "reason": "slow"}
+    OK_STATS = {"state": "ok", "parsed": {"total": 1, "pending_total": 0}}
+    st, pend = tmp_paths()
+    reads = [SLOW, OK_STATS]
+    flaky = SP.probe(load_fn=CALM, now=6_000_000, probe_gap_seconds=0, state_path=st,
+                     pending_path=pend, health_fn=healthy,
+                     stats_fn=lambda: reads.pop(0) if reads else SLOW,
+                     sleep_fn=lambda _s: None)
+    check("a slow first read that the second look contradicts is not degraded",
+          flaky["criteria"] == [] and flaky.get("statsRetryRecovered") is True,
+          f"{flaky['criteria']} retry={flaky.get('statsRetryRecovered')}")
+
+    # And the second look must not become a second chance forever: a call that is
+    # slow twice in a row is still reported...
+    st, pend = tmp_paths()
+    twice = SP.probe(load_fn=CALM, now=6_000_000, probe_gap_seconds=0, state_path=st,
+                     pending_path=pend, health_fn=healthy,
+                     stats_fn=lambda: dict(SLOW), sleep_fn=lambda _s: None)
+    check("a call slow on both reads still defers as flaky (first sighting)",
+          twice.get("deferred") and twice["criteria"], f"{twice.get('deferred')}")
 
     # a probe against a dead port must actually come back inside the budget
     st, pend = tmp_paths()
