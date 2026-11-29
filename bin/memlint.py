@@ -191,6 +191,60 @@ def finding(ws, kind, path, severity, detail, line=None):
             "detail": detail, "line": line}
 
 
+def worktree_state(ws: str) -> dict | None:
+    """Branch, HEAD and lag of a workspace checkout, or None when it is not a git tree.
+
+    The lint reads memory from disk, so a checkout that lags its remote reports
+    yesterday's text as today's truth. Measured 2026-11-30: the shared life-journal
+    checkout was 54 commits behind, and memlint reported 20 stale entries that
+    `origin/main` had already re-checked the day before (PR #112); trade-os's one
+    action finding had been fixed upstream in `5b9e9c0` while its checkout sat 12
+    commits back. Every verdict stays exactly as it was — the note this feeds only
+    tells the reader which tree produced them.
+    """
+    def git(*args):
+        try:
+            return subprocess.run(["git", "-C", ws, *args], capture_output=True,
+                                  text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    top = git("rev-parse", "--show-toplevel")
+    if top is None or top.returncode != 0:
+        return None
+    head = git("rev-parse", "--short", "HEAD")
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    name = branch.stdout.strip() if branch is not None and branch.returncode == 0 else "HEAD"
+    behind = None
+    if name not in ("", "HEAD"):
+        rr = git("rev-list", "--count", f"HEAD..origin/{name}")
+        if rr is not None and rr.returncode == 0:
+            try:
+                behind = int(rr.stdout.strip())
+            except ValueError:
+                behind = None
+    return {"branch": name,
+            "head": head.stdout.strip() if head is not None and head.returncode == 0 else None,
+            "behind": behind}
+
+
+def worktree_note(ws: str) -> str:
+    """One report line saying whether this checkout is current; empty for a clean main."""
+    st = worktree_state(ws)
+    if not st:
+        return ""
+    head = f"（HEAD `{st['head']}`）" if st["head"] else ""
+    if st["behind"]:
+        return (f"- ⚠ 工作树落后 `origin/{st['branch']}` {st['behind']} 个提交{head}—— "
+                f"下列发现按旧树读出，**先核 `origin/{st['branch']}`** 再动手")
+    if st["branch"] in (None, "HEAD"):
+        return f"- ⚠ 工作树不在分支上{head}—— 下列发现不代表任何远端分支"
+    if st["branch"] not in ("main", "master"):
+        return (f"- ⚠ 工作树停在 `{st['branch']}`{head}—— 下列发现按该分支读出，"
+                f"**不代表默认分支**，先核 `origin/main`")
+    return ""
+
+
 def check_index(ws: str, now_date: datetime.date) -> list:
     """Lint `FUTURE.md`: capacity, dating, links, duplicate titles."""
     out = []
@@ -346,6 +400,9 @@ def render(findings: list, workspaces: list, run_id: str, actions: list) -> str:
     for ws in workspaces:
         mine = [f for f in findings if f["workspace"] == ws]
         lines += [f"## `{ws}`", ""]
+        note = worktree_note(ws)
+        if note:
+            lines += [note, ""]
         if not mine:
             lines += ["无发现。", ""]
             continue
@@ -545,6 +602,59 @@ def selftest() -> int:
                   + (" — off by one, `ENTRY` is matching the blank line above" 
                      if entry_lines == [2] else ""))
             ok = False
+        # A checkout that lags its remote reports old text as current, so the reader has
+        # to be told which tree produced the findings (2026-11-30: life-journal's shared
+        # checkout was 54 commits behind and 20 already-re-checked entries came back as
+        # stale; trade-os's one action finding was fixed upstream in `5b9e9c0`). The note
+        # is advisory — it must not change a single finding — and it has to name the real
+        # lag, so the fixture is a two-commit repo whose `origin/main` is one commit ahead.
+        try:
+            git_ok = subprocess.run(["git", "--version"], capture_output=True,
+                                    timeout=5).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            git_ok = False
+        if not git_ok:
+            print("selftest SKIP: worktree note (git not available)")
+        else:
+            repo = os.path.join(tmp, "lagging")
+            os.makedirs(repo)
+
+            def g(*args):
+                return subprocess.run(["git", "-C", repo, *args],
+                                      capture_output=True, text=True)
+
+            g("init", "-q")
+            g("symbolic-ref", "HEAD", "refs/heads/main")
+            g("config", "user.email", "selftest@example.invalid")
+            g("config", "user.name", "selftest")
+            open(os.path.join(repo, "f"), "w", encoding="utf-8").write("1")
+            g("add", "f")
+            g("commit", "-qm", "one")
+            open(os.path.join(repo, "f"), "w", encoding="utf-8").write("2")
+            g("commit", "-qam", "two")
+            g("update-ref", "refs/remotes/origin/main", g("rev-parse", "HEAD").stdout.strip())
+            g("reset", "-q", "--hard", "HEAD~1")
+            if "落后 `origin/main` 1 个提交" not in render([], [repo], "selftest-lag", []):
+                print("selftest FAIL: worktree lag note missing or names the wrong count")
+                ok = False
+            if "⚠" in render([], [ws], "selftest-nogit", []):
+                print("selftest FAIL: a non-git workspace got a worktree note")
+                ok = False
+            g("checkout", "-q", "-b", "feat/x")
+            if "停在 `feat/x`" not in render([], [repo], "selftest-branch", []):
+                print("selftest FAIL: worktree branch note missing")
+                ok = False
+            # The note is presentation only: a stale entry behind a lagging checkout must
+            # still be reported as a stale entry with the same severity, not swallowed.
+            os.makedirs(os.path.join(repo, ".future", "memory"))
+            open(os.path.join(repo, ".future", "memory", "old.md"), "w",
+                 encoding="utf-8").write("# old\n\n复核（2020-01-01）\n")
+            open(os.path.join(repo, "FUTURE.md"), "w", encoding="utf-8").write(
+                "- [old](.future/memory/old.md) — hook (2020-01-01)\n")
+            got = {x["severity"] for x in scan([repo]) if x["kind"] == "stale-entry"}
+            if got != {"info"}:
+                print(f"selftest FAIL: a lagging checkout changed findings: {got}")
+                ok = False
     print("selftest ok" if ok else "selftest FAILED")
     return 0 if ok else 1
 
@@ -593,6 +703,7 @@ def main() -> int:
 
     if a.json:
         print(json.dumps({"run_id": run_id, "workspaces": workspaces,
+                          "workspaces_git": {ws: worktree_state(ws) for ws in workspaces},
                           "summary": summarise(findings), "findings": findings,
                           "report": report_path}, ensure_ascii=False, indent=1))
     else:
