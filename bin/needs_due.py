@@ -18,7 +18,14 @@ NO-DEFAULT（2026-11-24 实读 36 条）：
 - `ACTION-NO-DATE`  ——默认行里有「我 + 动作词」却找不到日期：**要么补日期，要么改成"不动"**。
 - `SUMMARY`         ——不动型 / 无默认行各多少条，只作背景，不要求动作。
 
-结清的排除是机械的：`~~…~~` 里的文字不算，正文含「沉默到期」或「结清」也算已登记/已结清。
+结清的排除是机械的：`~~…~~` 里的文字不算；含「结清」**声明**的条目按声明上的日期判——
+早于声明日期的默认算已处置，晚于它的仍然报出来。
+
+> 2026-12-01 修：以前是「正文含『结清』就整条跳过」，于是**只是引用规则原话**
+> （「结清时就地写成 `~~…~~ → 已按默认结清 <日期>`」）的活条目会被整条吞掉：
+> 实测喂一个「2026-01-01 到期的默认 + 一句规则原话」的坏输入，脚本报 `expired=0`、退出码 0。
+> 现在只认**声明形态**（已…结清 / 我把这条…结清 / 本条结清 / 现查结清 / 按现状结清 / 默认生效…
+> 结清，或「结清」旁边就有真实日期），并拿声明日期当分界线；`--selftest` 钉住这个坏输入。
 
 用法：`python3 bin/needs_due.py [文件]`（默认 `reports/needs-you.md`）；
 加 `--check` 只回答"有没有需要动作的条目"（有则退出码 1），给脚本/定时任务用。
@@ -35,6 +42,12 @@ REGISTERED_INERT = re.compile(r"沉默即如此|不需要定时器|无到期日"
 # 需要的是用户开口。同理「直到你明确说」「当它下次汇报时」是事件触发。
 CONDITIONAL = re.compile(r"你若|如果你|直到|当.*时|等你|若是你|若你")
 DATE_ANY = re.compile(r"\d{4}-\d{2}-\d{2}")
+SETTLE = re.compile(r"结清|按默认执行")
+# 结清**声明**（第一人称完成语），与「引用规则原话」相对：「结清时就地写成 …」不是声明。
+SETTLE_DECLARATIVE = re.compile(r"(已|我把|本条|本节|现查|按现状|默认生效)")
+# 规则原话的形态（模板占位、或讲怎么写的句子）——它只是「提到」结清，不是处置动作。
+SETTLE_TEMPLATE = re.compile(r"<日期>|就地写成|~~原默认")
+SELF_INERT = re.compile(r"不需要你|不用你管|只是让你知道|只报告|等你定")
 
 
 def strip_struck(text):
@@ -60,12 +73,36 @@ def due_of(text):
     return day + datetime.timedelta(days=1)
 
 
-def main(argv):
-    check = "--check" in argv
-    args = [a for a in argv[1:] if not a.startswith("--")]
-    path = args[0] if args else "reports/needs-you.md"
-    now = datetime.datetime.now()
+def settled_on(body):
+    """这条条目里「结清 / 按默认执行」**声明**所落的日期；没有声明则 None。
 
+    返回 None  = 没有结清声明，条目还活着，照常判；
+    返回 datetime.max = 有声明但没写日期，整条按已结清处理；
+    否则返回声明日期：早于它到期的默认算已处置，晚于它的仍会被报出来
+    （半结清的条目借此还能被发现，而不是被一个「结清」字样整条吞掉）。
+    """
+    latest = None
+    for line in body.split("\n"):
+        if not SETTLE.search(line):
+            continue
+        if not (SETTLE_DECLARATIVE.search(line) or DATE_ANY.search(line)):
+            continue
+        if SETTLE_TEMPLATE.search(line):
+            continue
+        found = re.findall(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2})?", line)
+        if not found:
+            return datetime.datetime.max
+        for s in found:
+            d = datetime.datetime.strptime(s[:10], "%Y-%m-%d")
+            if len(s) > 10:
+                hh, mm = s[11:].strip().split(":")
+                d = d.replace(hour=int(hh), minute=int(mm))
+            if latest is None or d > latest:
+                latest = d
+    return latest
+
+
+def analyse(path, now):
     expired = []      # (标题, 到期)
     action_no_date = []  # 标题
     inert = []        # 标题
@@ -73,8 +110,7 @@ def main(argv):
 
     for title, body in blocks(path):
         body = strip_struck(body)
-        if "结清" in body:
-            continue
+        settled = settled_on(body)
         lines = [l for l in body.split("\n") if "沉默到期" in l or "默认" in l]
         joined_body = " ".join(body.split("\n"))
         due = None
@@ -83,9 +119,15 @@ def main(argv):
             if d and (due is None or d < due):
                 due = d
         if due:
-            if due < now:
-                expired.append((title, due))
+            # 逐个到期日判：结清声明之前的不算，之后的仍然要报（半结清 / 声明后又写新默认）
+            live = [d for d in (due_of(l) for l in lines) if d]
+            if settled is not None:
+                live = [d for d in live if d > settled]
+            if live and min(live) < now:
+                expired.append((title, min(live)))
             continue
+        if settled is not None:
+            continue              # 有结清声明、又没有活着的到期日 → 已结清
         if not lines:
             # 通篇没有「默认」行的：如果正文自己就说了「不需要你做什么 / 只报告」，
             # 那它本来就没有待拍板的事项，不该计入待补队列。
@@ -105,12 +147,64 @@ def main(argv):
             continue
         action_no_date.append(title)
 
+    return expired, action_no_date, inert, no_default
+
+
+def report(res):
+    expired, action_no_date, inert, no_default = res
     for title, due in expired:
         print(f"EXPIRED  {due:%Y-%m-%d %H:%M}  {title[:70]}")
     for title in action_no_date:
         print(f"ACTION-NO-DATE  {title[:70]}")
     print(f"SUMMARY  expired={len(expired)} action-no-date={len(action_no_date)} "
           f"inert={len(inert)} no-default={len(no_default)}")
+
+
+def selftest(tmpdir):
+    """钉住修之前那条假绿，以及两种真结清与两种真到期。"""
+    import os
+    now = datetime.datetime(2026, 12, 1, 12, 0)
+    cases = [
+        # (名称, 内容, 期望 expired 条数)
+        ("引用规则原话 + 活着的过期默认（修之前这条报 0）",
+         "### 1. 危险样例\n\n- **我的默认（沉默到期 2026-01-01 08:30）**：派一轮只出表的工单。\n"
+         "- 规则原话：结清时就地写成 `~~原默认…~~ → 已按默认结清 <日期>`。\n", 1),
+        ("声明里带日期且晚于默认 → 已结清",
+         "### 1. 已结清\n\n- **我的默认（沉默到期 2026-01-01 08:30）**：派工单。\n"
+         "- **2026-11-30 22:47 已按默认结清**：载体消失。\n", 0),
+        ("声明没日期 → 整条按已结清",
+         "### 1. 已结清\n\n- **我的默认（沉默到期 2026-01-01 08:30）**：派工单。\n"
+         "- 「维持本地」＝我把这条按默认结清。\n", 0),
+        ("半结清：声明之后又有新的过期默认 → 要报",
+         "### 1. 半结清\n\n- **我的默认（沉默到期 2026-01-01 08:30）**：派工单。\n"
+         "- **2026-11-30 22:47 已按默认结清**：这一半处置完。\n"
+         "- **新的默认（沉默到期 2026-12-01 00:30）**：再派一轮。\n", 1),
+        ("划掉的默认不算",
+         "### 1. 作废\n\n- ~~**默认（沉默到期 2026-01-01 08:30）：A**~~ **作废**。\n", 0),
+    ]
+    bad = 0
+    for i, (name, text, want) in enumerate(cases):
+        p = os.path.join(tmpdir, f"selftest-{i}.md")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        got = len(analyse(p, now)[0])
+        ok = got == want
+        print(f"{'ok  ' if ok else 'FAIL'}  expired={got} want={want}  {name}")
+        bad += 0 if ok else 1
+    return 1 if bad else 0
+
+
+def main(argv):
+    if "--selftest" in argv:
+        import tempfile
+        with tempfile.TemporaryDirectory() as day:
+            return selftest(day)
+    check = "--check" in argv
+    args = [a for a in argv[1:] if not a.startswith("--")]
+    path = args[0] if args else "reports/needs-you.md"
+    res = analyse(path, datetime.datetime.now())
+    expired, action_no_date = res[0], res[1]
+    report(res)
 
     if check:
         return 1 if (expired or action_no_date) else 0
