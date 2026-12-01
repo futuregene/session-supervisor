@@ -679,8 +679,74 @@ def consistency_is_one_sided():
           caught.get("wakes", {}).get("missing") == 1, f"missing={caught}")
 
 
-# --------------------------------------------------- 7. retention is lossless in identity
+# ------------------------------ 6b. a lost row is named, and rows do not cancel out
 
+
+def dispatch_identity_is_not_a_bucket():
+    """A row lost from the store must be reported, named, and never cancelled out.
+
+    `dispatch`, `sent` and `wakes` rows carry no `id`/`kind`/`handledAtMs`, so the one
+    identity tuple this module used to have was `(None, None, None)` for every row of
+    those files — a single bucket for the whole file, and a count that could say
+    "consistent" while a row was gone. So this pins the three things that make the
+    verdict trustworthy, on a real tree rather than on the shared fixture: a loss is
+    `missing` and *named*, a second row's presence cannot cover it, and a store row the
+    file legitimately lacks is not called a loss.
+    """
+    tmp = tempfile.mkdtemp(prefix="identity-")
+    root = os.path.join(tmp, "root")
+    db = os.path.join(tmp, "i.db")
+    p = store.paths(root)
+    rows = [
+        {"ts": "2026-12-01T10:00:00+08:00", "session": "s1", "title": "甲",
+         "accept": "a", "repo": "", "note": "", "closed": False},
+        {"ts": "2026-12-01T11:00:00+08:00", "session": "s2", "title": "乙",
+         "accept": "b", "repo": "", "note": "", "closed": False},
+        {"ts": "2026-12-01T12:00:00+08:00", "session": "s3", "title": "丙",
+         "accept": "c", "repo": "", "note": "", "closed": False},
+    ]
+    store._write_jsonl(p["dispatch"], rows)
+    conn = store.connect(db)
+    store.import_from_files(conn, root)
+
+    diff = store.consistency_diff(root, db)["dispatch"]
+    check("three dispatch rows are three identities, not one bucket",
+          diff["missing"] == 0 and diff["extra"] == 0
+          and len({store._ident_dispatch(r) for r in rows}) == 3, json.dumps(diff))
+
+    # Drop one row and leave the store's row count the same (an unrelated extra row):
+    # that is the shape a per-bucket count reads as "nothing is missing".
+    conn.execute("DELETE FROM dispatch WHERE session='s2'")
+    store.append_dispatch(conn, {"ts": "2026-12-01T13:00:00+08:00", "session": "s9",
+                                 "title": "无关", "accept": "x", "repo": "", "note": "",
+                                 "closed": False})
+    conn.close()
+    diff = store.consistency_diff(root, db)["dispatch"]
+    named = " ".join(row["row"] for row in diff.get("lost", []))
+    check("a lost dispatch row is reported even when the row count is unchanged",
+          diff["missing"] == 1 and "s2" in named,
+          f"missing={diff['missing']} lost={diff.get('lost')}")
+    check("the named row carries a reason a reader can act on",
+          bool(diff.get("lost")) and bool(diff["lost"][0]["why"]),
+          json.dumps(diff.get("lost"), ensure_ascii=False)[:200])
+    check("the unrelated extra row is not called a lost write",
+          diff["extra"] == 1 and "s9" not in named, json.dumps(diff, ensure_ascii=False))
+
+    # A store row whose *body* differs but whose identity is intact: something wrote the
+    # file and not the store. That is `drifted` — named, but not a lost row.
+    conn = store.connect(db)
+    conn.execute("UPDATE dispatch SET row_json=? WHERE session='s1'",
+                 (store._dumps(dict(rows[0], note="库里改过的版本")),))
+    conn.commit()
+    conn.close()
+    diff = store.consistency_diff(root, db)["dispatch"]
+    check("a row whose body differs from the store is drifted, not lost",
+          diff["missing"] == 1 and len(diff.get("drifted", [])) == 1
+          and "note" in diff["drifted"][0]["differs_in"],
+          f"missing={diff['missing']} drifted={diff.get('drifted')}")
+
+
+# --------------------------------------------------- 7. retention is lossless in identity
 
 def retention_keeps_identity():
     """Retention may drop the prose; it may not drop the row, or hide it from the check.
@@ -1040,6 +1106,8 @@ def main(argv):
     mirror_actions_export_back()
     print("== 6. the consistency verdict is one-sided")
     consistency_is_one_sided()
+    print("== 6b. a lost row is named, and rows do not cancel out")
+    dispatch_identity_is_not_a_bucket()
     print("== 7. retention keeps identity, drops prose")
     retention_keeps_identity()
     print("== 8. every writer of a mirrored file calls the store")

@@ -906,8 +906,11 @@ def check_store_consistency() -> tuple[bool, str]:
 
     While every module dual-writes (store first, file second) the reverse — the store
     having a row the file does not — is the normal sub-millisecond window, so only a
-    *lost* write fails here. The comparison runs against the deployment checkout, not
-    this worktree: `state/` is untracked, so a worktree never holds the live files.
+    *lost* write fails here. A row whose body drifted is reported by name but does not
+    fail this gate (see `store.diff_trees`: the store keeps the older text, which is a
+    reconciliation, not a mirror failure). The comparison runs against the deployment
+    checkout, not this worktree: `state/` is untracked, so a worktree never holds the
+    live files.
     """
     out = run(["git", "worktree", "list", "--porcelain"]).stdout
     roots = [line.split(" ", 1)[1].strip() for line in out.splitlines()
@@ -918,8 +921,16 @@ def check_store_consistency() -> tuple[bool, str]:
         return True, f"no live database under {root} (step 1 only on this host)"
     p = run([sys.executable, os.path.join(ROOT, "bin", "store.py"),
              "--check-consistency", "--no-lost", "--root", root, "--db", db])
-    tail = (p.stdout or "").strip().splitlines()
-    return p.returncode == 0, (tail[-1] if tail else f"exit {p.returncode}")
+    lines = [line.strip() for line in (p.stdout or "").strip().splitlines() if line.strip()]
+    if not lines:
+        return p.returncode == 0, f"exit {p.returncode}"
+    # `store.py` now names every lost/drifted row on its own line. Compressing them
+    # into the one-line table keeps the names (which is the point) but stops a bad
+    # run from pushing the other 40 results off the screen.
+    detail = " | ".join(lines[:4])
+    if len(lines) > 4:
+        detail += f" (+{len(lines) - 4} more)"
+    return p.returncode == 0, detail
 
 
 def check_doc_links() -> tuple[bool, str]:

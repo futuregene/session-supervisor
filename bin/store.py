@@ -669,71 +669,248 @@ def compare_trees(left_root, right_root):
     return problems
 
 
+# ------------------------------------------------ the identity of a legacy row
+
+#: How each legacy log says "this is the same row". One function per file.
+#:
+#: Identity is what lets the check tell "this row is gone" from "the store kept an
+#: older copy of it". There used to be one tuple for every file — `(id, kind,
+#: handledAtMs)` — and `dispatch`, `sent` and `wakes` rows carry none of those three
+#: fields, so every row of those files landed in the single bucket
+#: `(None, None, None)`. `missing`/`extra` then degenerated into "how many rows are
+#: left over": one row really lost from the store could be cancelled out by any other
+#: row being present, and the check reported *consistent*. Measured 2026-12-01: 334
+#: dispatch rows, 1 bucket. That is the failure this whole module exists to catch,
+#: inside the checker itself.
+#:
+#: The rule for a new file: name the fields the writer sets **once, when the row is
+#: created**, and never on update. When in doubt pick the *narrower* identity — a
+#: false "missing" is read by a human in a minute, while a false green is read by
+#: nobody. Two rows that are legitimately distinct must never share an identity, which
+#: is why `dispatch` carries `closed`: `append_dispatch` records a tombstone as a
+#: second row with the same session/ts/title and only `closed` flipped.
+def _ident_event(row):
+    if row.get("id"):
+        return ("event", row.get("id"), row.get("kind"), row.get("handledAtMs"))
+    # Pre-`id` rows still get an identity instead of a shared `None` bucket.
+    return ("event-noid", row.get("kind"), row.get("sessionId"),
+            row.get("detectedAtMs"), row.get("emittedAtMs"), row.get("handledAtMs"))
+
+
+def _ident_ledger(row):
+    return ("ledger", row.get("ts"), row.get("sessionId"), row.get("requestId"),
+            row.get("action"))
+
+
+def _ident_dispatch(row):
+    return ("dispatch", row.get("session"), row.get("ts"), row.get("title"),
+            bool(row.get("closed")))
+
+
+def _ident_sent(row):
+    return ("sent", row.get("ts"), row.get("sessionId"))
+
+
+def _ident_wakes(row):
+    return ("wakes", row.get("ts"), row.get("reason"))
+
+
+def _ident_raw(row):
+    """Unknown shape: the row *is* its identity, so any change is a difference.
+
+    Fails closed on purpose. A file nobody wrote an identity for must never be able to
+    produce a green verdict by everything collapsing into one bucket.
+    """
+    return ("raw", _dumps(row))
+
+
+IDENTITY = {"pending": _ident_event, "handled": _ident_event,
+            "approval_ledger": _ident_ledger, "dispatch": _ident_dispatch,
+            "sent": _ident_sent, "wakes": _ident_wakes}
+
+#: The narrower key a missing row is explained against ("the store has this session+ts
+#: but a different `closed`"). Only used for the explanation, never for the verdict.
+CORE = {"pending": lambda r: ("event", r.get("id")) if r.get("id")
+        else ("event-noid", r.get("kind"), r.get("sessionId"), r.get("detectedAtMs")),
+        "handled": lambda r: ("event", r.get("id")) if r.get("id")
+        else ("event-noid", r.get("kind"), r.get("sessionId"), r.get("detectedAtMs")),
+        "approval_ledger": _ident_ledger,
+        "dispatch": lambda r: ("dispatch", r.get("session"), r.get("ts")),
+        "sent": _ident_sent,
+        "wakes": lambda r: ("wakes", r.get("ts"))}
+
+
+def _diff_fields(a, b, limit=6):
+    """Which fields two rows disagree on — the answer is what a reader acts on."""
+    fields = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+    if len(fields) > limit:
+        return fields[:limit] + [f"+{len(fields) - limit} more"]
+    return fields
+
+
+def _drift_note(field_row, store_row, fields):
+    """Name the differing fields, with sizes when they are text.
+
+    The sizes are what tell the reader *which* copy is fuller. Neither copy is
+    automatically the newer one — a hand edit can shorten as easily as lengthen — so
+    the note must not pick a direction on its behalf.
+    """
+    bits = []
+    for f in fields:
+        a, b = field_row.get(f), store_row.get(f)
+        if isinstance(a, str) and isinstance(b, str):
+            bits.append(f"{f} ({len(a)} chars in file, {len(b)} in store)")
+        else:
+            bits.append(str(f))
+    return ", ".join(bits)
+
+
+def _describe(name, row):
+    """Name one row on one line, without depending on a field it may not carry."""
+    if name in ("pending", "handled"):
+        bits = [row.get("id") or "(no id)", row.get("kind") or "",
+                row.get("sessionId") or ""]
+        if row.get("handledAtMs") is not None:
+            bits.append(f"handledAtMs={row['handledAtMs']}")
+        elif row.get("detectedAtMs") is not None:
+            bits.append(f"detectedAtMs={row['detectedAtMs']}")
+    elif name == "dispatch":
+        bits = [row.get("session") or "(no session)", row.get("ts") or "",
+                "closed" if row.get("closed") else "open",
+                "title=" + repr((row.get("title") or "")[:40])]
+    elif name == "sent":
+        bits = [row.get("sessionId") or "(no session)", f"ts={row.get('ts')}"]
+    elif name == "wakes":
+        bits = [f"ts={row.get('ts')}", f"reason={row.get('reason')}"]
+    elif name == "approval_ledger":
+        bits = [f"ts={row.get('ts')}", row.get("sessionId") or "",
+                row.get("requestId") or "", row.get("action") or ""]
+    else:
+        bits = [_dumps(row)[:80]]
+    return " ".join(str(b) for b in bits if b)
+
+
 def diff_trees(file_root, out_root):
     """What the files have and the database export does not — and the reverse.
 
-    Two different questions hide behind "the store and the files agree":
+    Three questions hide behind "the store and the files agree":
 
-      * **missing** — the file has a row the store does not. That is a mirror that
-        failed, i.e. a write that reached the file and not the database. This is the
-        only one that is a defect while dual-writing.
-      * **extra** — the store has a row the file does not. While every module writes
-        the store *first* and the file second, this is the normal one-millisecond
-        window between the two writes, not a defect.
+      * **missing** — the file has a row the store does not, *and no row with the same
+        identity either*. That is a write that reached the file and not the database
+        (or a hand edit of the file), and it is the defect this check exists for.
+        Every such row is named individually: a count alone forces the next reader to
+        re-derive which row it was, which is exactly the work this check should do.
+      * **extra** — the store has a row the file does not. Not a defect: the store is
+        the append-only *history* and each legacy file is its *projection*, so extra
+        rows are (a) the one-millisecond window of the store-first write order, (b) a
+        superseded version of a row the file was later rewritten to hold, (c) the
+        retention policy's slimmed copies, (d) rows of a session that `prune` dropped
+        from the file, or (e) a store-side double write — the one case here that *is* a
+        defect, and the one this direction cannot tell apart from history. Measure (e)
+        directly instead of guessing:
+        `SELECT id, kind, handled_ms FROM events GROUP BY 1,2,3 HAVING COUNT(*)>1`
+        (measured 2026-12-01 on this deployment: 1850 such groups, and exactly 1850 rows
+        reported as `extra` on `handled` — duplicate rows inside the store, whose cause
+        is a separate question this direction cannot answer).
+      * **drifted** — the store has a row with this identity, but the *file's* body
+        differs. Also not a lost *row*, but not silence either: something wrote the
+        file without writing the store, so the store holds an older text. Reported by
+        name and by differing field, and a failure unless `--no-lost`.
 
-    Keeping them apart is what makes this checkable on a live deployment: an exact
-    comparison would go red on a race nobody cares about, and then someone would
+    The earlier docstring claimed "the store ahead of the file only happens in the
+    sub-millisecond window". That is wrong and was measured wrong on the live
+    deployment: a dispatch tombstone edited in place in `state/dispatch.jsonl` leaves
+    the store holding the pre-edit version *forever*, and a `prune`/`retain` pass
+    leaves whole classes of rows in one place only. So the question this function asks
+    is per-row: "is this file row accounted for by some store row with the same
+    identity?" — not "are the two lists equal".
+
+    Keeping the directions apart is what makes this checkable on a live deployment: an
+    exact comparison would go red on a race nobody cares about, and then someone would
     weaken it until it caught nothing.
     """
-    from collections import Counter
     lp, rp = paths(file_root), paths(out_root)
     diff = {}
 
-    def match(file_rows, db_rows, allow_slim):
-        """How many file rows the database does not hold, in any legal shape.
+    def match(name, file_rows, db_rows, allow_slim):
+        """Account for every file row against the store, one row at a time.
 
         A handled row may be present (a) as written, (b) in the retention shape the
         current policy produces, or (c) — when the policy's field list has changed
-        since that row was slimmed — as *some* slim row with the same identity. (c)
-        matters because otherwise widening `SLIM_FIELDS` turns every previously slimmed
-        row into a false "lost write" for a day, and the first person to see that would
-        weaken the check. Identity is `(id, kind, handledAtMs)`, so a deleted row still
-        cannot match; `extra` is counted on the same identity so the two directions of
-        the comparison agree with each other.
+        since that row was slimmed — as *some* row with the same identity. (c) matters
+        because otherwise widening `SLIM_FIELDS` turns every previously slimmed row
+        into a false "lost write" for a day, and the first person to see that would
+        weaken the check.
         """
-        def ident(row):
-            return (row.get("id"), row.get("kind"), row.get("handledAtMs"))
+        ident_of = IDENTITY.get(name, _ident_raw)
+        core_of = CORE.get(name, ident_of)
+        dumps = [_dumps(r) for r in db_rows]
+        idents = [ident_of(r) for r in db_rows]
+        cores = [core_of(r) for r in db_rows]
+        used = [False] * len(db_rows)
+        by_exact, by_ident, by_core = {}, {}, {}
+        for i, d in enumerate(dumps):
+            by_exact.setdefault(d, []).append(i)
+            by_ident.setdefault(idents[i], []).append(i)
+            by_core.setdefault(cores[i], []).append(i)
 
-        exact = Counter(_dumps(r) for r in db_rows)
-        ids = Counter(ident(r) for r in db_rows)
-        missing = slimmed = 0
+        def take(pool, key):
+            """Claim one unused store row under `key`, so duplicates cannot mask."""
+            for i in pool.get(key, ()):
+                if not used[i]:
+                    used[i] = True
+                    return i
+            return None
+
+        lost, drifted = [], []
+        slimmed = 0
         for row in file_rows:
-            if exact[_dumps(row)] > 0:
-                exact[_dumps(row)] -= 1
-                ids[ident(row)] -= 1
+            if take(by_exact, _dumps(row)) is not None:
                 continue
             if allow_slim:
-                if exact[_dumps(slim_event(row))] > 0:
-                    exact[_dumps(slim_event(row))] -= 1
-                    ids[ident(row)] -= 1
+                if take(by_exact, _dumps(slim_event(row))) is not None:
                     slimmed += 1
                     continue
-                if ids[ident(row)] > 0:
-                    ids[ident(row)] -= 1
+                if take(by_ident, ident_of(row)) is not None:
                     slimmed += 1
                     continue
-            missing += 1
-        return missing, sum(v for v in ids.values() if v > 0), slimmed
+            hit = take(by_ident, ident_of(row))
+            if hit is not None:
+                fields = _diff_fields(row, db_rows[hit])
+                drifted.append({"row": _describe(name, row),
+                                "in_store": _describe(name, db_rows[hit]),
+                                "differs_in": fields,
+                                "note": _drift_note(row, db_rows[hit], fields)})
+                continue
+            same_key = [db_rows[i] for i in by_core.get(core_of(row), ())]
+            if not same_key:
+                why = "no store row carries this identity"
+            else:
+                fields = _diff_fields(row, same_key[0])
+                why = ("the store holds fewer copies of this identical row than the file"
+                       if not fields else
+                       "the store has this key but differs in: " + ", ".join(fields))
+            lost.append({"row": _describe(name, row), "why": why})
+
+        return {"missing": len(lost), "extra": sum(1 for u in used if not u),
+                "slimmed": slimmed, "lost": lost, "drifted": drifted}
 
     for name in ("pending", "handled", "approval_ledger", "dispatch", "sent", "wakes"):
         # A handled event may legitimately be present in its retention shape: the
         # policy is allowed to drop the prose, and the check must not call that a
         # lost write. Everything else is compared as written.
-        missing, extra, slimmed = match(_read_jsonl(lp[name]), _read_jsonl(rp[name]),
-                                        allow_slim=(name == "handled"))
-        diff[name] = {"missing": missing, "extra": extra}
-        if slimmed:
-            diff[name]["slimmed"] = slimmed
+        got = match(name, _read_jsonl(lp[name]), _read_jsonl(rp[name]),
+                    allow_slim=(name == "handled"))
+        entry = {"missing": got["missing"], "extra": got["extra"]}
+        if got["slimmed"]:
+            entry["slimmed"] = got["slimmed"]
+        # Named rows are capped: a fresh database would otherwise put every file row
+        # in the report, and the count is what says how bad it is.
+        if got["lost"]:
+            entry["lost"] = got["lost"][:50]
+        if got["drifted"]:
+            entry["drifted"] = got["drifted"][:50]
+        diff[name] = entry
 
     for name in ("state", "health", "approval_cache", "taskruns"):
         fa, fb = _load_json(lp[name], None), _load_json(rp[name], None)
@@ -1564,9 +1741,9 @@ def main(argv):
     ap.add_argument("--check-consistency", action="store_true",
                     help="compare the live database against the live files")
     ap.add_argument("--no-lost", action="store_true",
-                    help="with --check-consistency: only a row the files have and the "
-                         "store does not is a failure (the other direction is the "
-                         "write-store-first window, and is reported only)")
+                    help="with --check-consistency: fail only on a row the files have "
+                         "and the store does not. Both other directions (extra rows, and "
+                         "a row whose body drifted) are reported by name but not failed")
     ap.add_argument("--disable", default=None, metavar="MODULES",
                     help="comma-separated module switch to turn off")
     ap.add_argument("--enable", default=None, metavar="MODULES")
@@ -1642,7 +1819,21 @@ def main(argv):
         diff = consistency_diff(root, db)
         lost = {k: v for k, v in diff.items() if v.get("missing")}
         ahead = {k: v for k, v in diff.items() if v.get("extra")}
-        if lost or (ahead and not args.no_lost):
+        drift = {k: v for k, v in diff.items() if v.get("drifted")}
+
+        def named_missing(entries):
+            """One line per row the report can point at (see diff_trees)."""
+            for k, entry in entries.items():
+                for row in entry.get("lost", []):
+                    print(f"  missing  {k:<16} {row['row']} :: {row['why']}")
+
+        def named_drift(entries, suffix=""):
+            for k, entry in entries.items():
+                for row in entry.get("drifted", []):
+                    print(f"  drifted  {k:<16} {row['row']} :: edited in one place only: "
+                          f"{row.get('note') or ', '.join(row['differs_in'])}{suffix}")
+
+        if lost or (ahead and not args.no_lost) or (drift and not args.no_lost):
             bits = []
             if lost:
                 bits.append("missing from db: " + ", ".join(
@@ -1651,12 +1842,34 @@ def main(argv):
             if ahead:
                 bits.append("only in db: " + ", ".join(
                     f"{k}={v['extra']}" for k, v in ahead.items()))
+            if drift and not args.no_lost:
+                bits.append("drifted: " + ", ".join(
+                    f"{k}={len(v['drifted'])}" for k, v in drift.items()))
             print("INCONSISTENT: " + "; ".join(bits))
+            named_missing(lost)
+            named_drift(drift)
+            if ahead:
+                print("  (the `only in db` rows are the store's history — the retention "
+                      "shape, superseded versions, or rows `prune` dropped from the file)")
             return 1
-        if ahead:
-            print("consistent for lost writes; store ahead of the files in "
-                  + ", ".join(f"{k}={v['extra']}" for k, v in ahead.items())
-                  + " (the write-store-first window, normal while dual-writing)")
+        if ahead or drift:
+            bits = []
+            if ahead:
+                bits.append("store ahead of the files in "
+                            + ", ".join(f"{k}={v['extra']}" for k, v in ahead.items())
+                            + " (history: the store-first window, retention, or pruned rows)")
+            if drift:
+                bits.append(f"{sum(len(v['drifted']) for v in drift.values())} rows "
+                            "differ in content (drifted, not a lost row)")
+            # Rows the store accounts for only by identity (the retention shape). They
+            # are not lost, but a check that kept them quiet would be hiding the one
+            # path where "matched" does not mean "the same bytes are here".
+            only_ident = {k: v["slimmed"] for k, v in diff.items() if v.get("slimmed")}
+            if only_ident:
+                bits.append("matched by identity only (retention shape): "
+                            + ", ".join(f"{k}={n}" for k, n in only_ident.items()))
+            print("consistent for lost writes; " + "; ".join(bits))
+            named_drift(drift, " (not a lost row)")
             return 0
         print(f"consistent: {db} agrees with {root} on all {len(LEGACY)} legacy files")
         return 0

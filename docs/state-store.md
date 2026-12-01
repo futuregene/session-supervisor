@@ -60,6 +60,22 @@ python3 bin/store.py --probe approval_ledger
 python3 bin/selftest_store.py                 # 去重/崩溃/并发/写放大/保留/接线
 ```
 
+**一致性检查问的是「每一行文件行有没有一行库行能对上」，不是「两张表是否一样长」。**
+判定按每条日志自己的**身份**（`bin/store.py` 的 `IDENTITY`）：`pending`/`handled` 用
+`id+kind+handledAtMs`，`dispatch` 用 `session+ts+title+closed`（`closed` 必须在内：墓碑是同一
+`session/ts/title` 的第二行，只翻 `closed`），`sent` 用 `ts+sessionId`，`wakes` 用 `ts+reason`。
+没有身份的形态一律退化成「整行就是身份」（严，只会多报不会漏报）。三种结果分开报：
+
+| 结果 | 含义 | `--no-lost` 下是否失败 |
+|---|---|---|
+| `missing`（**逐行点名**） | 文件有、库里连同一身份的都没有——写到文件没写进库，或文件被就地改过 | **是** |
+| `drifted`（逐行点名，带字段名与字数） | 库里有同一身份的行，但正文不同——有一边被单独改过 | 否，但要看见 |
+| `extra`（计数） | 库里有、文件没有——库是历史、文件是投影：写库在先的那一毫秒、被新版本取代的旧行、保留策略的瘦身副本、`prune` 丢掉的会话 | 否 |
+
+判据的来历值得记住：这三个文件（`dispatch`/`sent`/`wakes`）的行里没有 `id`/`kind`/`handledAtMs`，
+旧版只用一个身份元组，于是整份文件挤进 `(None,None,None)` 一个桶，`missing`/`extra` 退化成了
+「还剩几行」的减法，红了也点不出是哪一行——一份全在一个桶里的台账，两个方向都只剩计数。
+
 `state/store-mode.json` 是开关本体（缺省=全开），运行态，不进 git。
 
 **空表怎么判**：`approval_ledger` 曾长期 0 行。"从没决策过"与"镜写断了"在表上长得一样，
@@ -76,6 +92,7 @@ python3 bin/selftest_store.py                 # 去重/崩溃/并发/写放大/�
 | 写放大：一轮扫描的写入字节与耗时，对比整份文档重写 | 4 |
 | 每个模块的镜写动作导出回自己的文件 | 5 |
 | 一致性判据单向（库领先=正常，文件领先=丢写） | 6 |
+| 丢一行能被点名、且另一行的存在抵不掉（`dispatch` 的分桶退化回来了就红） | 6b |
 | 每个写文件的模块都调了镜写（读源码核对） | 8 |
 | 瘦身不弄瞎卡片：`TRIAGE_FIELDS` 逐字段相等，只丢正文 | 9 |
 | `approvals.py` 一次决策同时进文件与库 | 10 |
