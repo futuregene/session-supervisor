@@ -52,8 +52,14 @@
 ## 3. 每次唤醒的动作顺序（本文件每轮自动注入，是最省的那份）
 
 `python3 bin/lock.py acquire`（另一个回合在跑就立刻退出）→ 读 `bin/inbox.py list --brief --limit 20`
-看待处理事件（唤醒卡里已渲染；要全文才 `list --json`）→ 逐条处置 → `bin/inbox.py ack <id>` →
-`python3 bin/lock.py release` → 按 `git status` 决定是否 commit。一次唤醒最多 5 个会话、25 次工具调用。
+看待处理事件（唤醒卡里已渲染；要全文才 `list --json`）→ **`life-mesh inbox --session <本会话 id>`
+收一次跨设备消息**（卡片与扫描器都看不到它；未注册或服务端取不到就跳过，别为此重试）→ 逐条处置 →
+`bin/inbox.py ack <id>` → `python3 bin/lock.py release` → 按 `git status` 决定是否 commit。
+一次唤醒最多 5 个会话、25 次工具调用。
+
+> **为什么要这一步**：`life-mesh` 的消息只落在服务端信箱里，`bin/scan.py` 不会把它变成事件、
+> 唤醒卡也不会渲染它 ⇒ 没有这一步，别的设备/会话发来的执行指令会**永远躺着无人读**，而发送方以为送到了。
+> **注册了却不收，等于没注册**（别名在注册表里只是"能被找到"，收件要主动拉）。
 
 > **先读这次唤醒迟到了多久。** `logs/scan.log` 里的 `resync scan (gap Ns > 300s)` 与
 > `[blind] recovered after N failing scans (起 → 止)` 是**上一段空窗的欠账提示**，不是日志噪声：
