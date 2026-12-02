@@ -234,10 +234,13 @@ mt=$(git rev-parse origin/main^{tree})
    点名一个你也没核过存在性的名字，等于把"验收成立"押在对方的猜法上——到关单才发现分支从未存在、
    或那条要求与该仓自己的规矩相反。
 
-   **发给任何会话的"推分支 / 开 PR / 合并 / 部署"指令，先读它自己的用户轮次**
-   （`future session transcript --session <sid> --select user`）：任务书比仓规更具体，
-   一句 "Local commit only. Do not push…" 就覆盖仓 `AGENTS.md` 的通用授权。
-   仓规只能证明"这个仓允许推"，不能证明"这一单允许推"。
+   **回答或指挥任何会话之前，先读它自己的用户轮次**
+   （`future session transcript --session <sid> --select user`）：任务书比仓规更具体。
+   发"推分支 / 开 PR / 合并 / 部署"指令时，一句 "Local commit only. Do not push…" 就覆盖仓
+   `AGENTS.md` 的通用授权；仓规只能证明"这个仓允许推"，不能证明"这一单允许推"。
+   回答提问、代答选择题、确认下一步同样要先读——用户已经在那张卡上答过的不得覆盖，
+   `state/deferred-sends.jsonl` 里为它排队的相反草稿要删掉；判据是有没有比他更新的用户轮次，
+   不是我是否已经想好了答案（判别与两道闸见 `docs/gotcha-send.md` 的 A16）。
 
 4. **自动批准**：由 `bin/approvals.py` 写 `state/approvals.jsonl` + `reports/approvals.md`，不要手写。
 
