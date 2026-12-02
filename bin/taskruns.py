@@ -268,6 +268,7 @@ def collect(cfg=None, state=None, now_ms=None, force=False, fetch=True):
                 "lastReviewMs": now_ms, "firstSeenMs": now_ms,
                 "failureStreak": 0, "overlapStreak": 0,
                 "reviewPending": False, "reviewEmittedRuns": 0,
+                "anomalyEventMs": {}, "anomalySuppressed": {},
             }
         rec["name"] = t.get("name")
         rec["trigger"] = t.get("trigger")
@@ -324,11 +325,33 @@ def collect(cfg=None, state=None, now_ms=None, force=False, fetch=True):
                     "detectedAtMs": now_ms,
                 })
             for kind, prio, summary, detail in anomalies(r):
+                # One wake per *fact*, not per run. A task on a 5-second interval
+                # (`mesh-deliver`) turns a two-minute server outage into a dozen
+                # high-priority events, and each one wakes this session for a whole
+                # run — measured 2026-12-02 11:06–11:07: 12 `task_run_failed` events
+                # for the same `Connection refused`, one wake each. The first failure
+                # still reports immediately; repeats of the same kind for the same
+                # task are folded until the cooldown expires, and the next event says
+                # how many were folded. 0 = no coalescing (the code default, which is
+                # what the selftests use; deployments set `task_anomaly_cooldown_minutes`
+                # in bin/config.json — 30 is the value this deployment runs with).
+                cool_ms = int(float(cfg.get("task_anomaly_cooldown_minutes", 0) or 0) * 60_000)
+                last = (rec.get("anomalyEventMs") or {}).get(kind)
+                if cool_ms > 0 and last is not None and now_ms - int(last) < cool_ms:
+                    suppressed = rec.setdefault("anomalySuppressed", {})
+                    suppressed[kind] = int(suppressed.get(kind) or 0) + 1
+                    continue
+                folded = int((rec.get("anomalySuppressed") or {}).get(kind) or 0)
+                rec.setdefault("anomalyEventMs", {})[kind] = now_ms
+                if folded:
+                    rec["anomalySuppressed"][kind] = 0
+                    summary = f"{summary}（此前同类的 {folded} 次已合并，未单独上报）"
                 events.append({
                     "id": event_id(kind, r.get("id")), "kind": kind, "priority": prio,
                     "sessionId": "", "sessionName": (t.get("name") or "")[:80],
                     "summary": summary, "detail": dict(detail, taskId=tid,
-                                                       taskName=t.get("name")),
+                                                       taskName=t.get("name"),
+                                                       foldedRepeats=folded),
                     "detectedAtMs": now_ms,
                 })
         rec["seenRunIds"] = (list(rec.get("seenRunIds") or []) + [r["id"] for r in unseen])[-cap:]

@@ -145,6 +145,78 @@ def main() -> int:
           [(e["kind"], e["priority"]) for e in ev if e["kind"] == "task_run_failed"]
           == [("task_run_failed", "high")], f"{[(e['kind'], e['priority']) for e in ev]}")
 
+    # 5e. a 5-second task must not wake the supervisor once per failed run.
+    # Measured 2026-12-02 11:06–11:07: the `life-journal-server` on localhost:9527 was
+    # down for ~2 minutes, `mesh-deliver` (every 5s) produced 12 `task_run_failed`
+    # events for the same `Connection refused`, and each high event woke this session
+    # for a whole run. First failure reports; repeats of the same kind for the same
+    # task are folded until the cooldown expires, and the next one says how many.
+    stC = {}
+    ledC = [run("c0")]
+    mod.fetch_tasks = lambda _cfg: ([T], "")
+    mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(ledC))
+    cfgC = {"task_review_every_runs": 6, "task_poll_seconds": 0,
+            "task_anomaly_cooldown_minutes": 30}
+    mod.collect(cfgC, state=stC, now_ms=100_000, force=True, fetch=True)  # baseline
+    ledC.append(run("c1", "failed", "", err="Connection refused"))
+    ev, stC = mod.collect(cfgC, state=stC, now_ms=105_000, force=True, fetch=True)
+    check("first failure still reports immediately",
+          [e["kind"] for e in ev if e["kind"] == "task_run_failed"] == ["task_run_failed"],
+          f"{[e['kind'] for e in ev]}")
+    folded = 0
+    for i in range(2, 6):  # four more failures, 5 s apart — same outage
+        ledC.append(run(f"c{i}", "failed", "", err="Connection refused"))
+        ev, stC = mod.collect(cfgC, state=stC, now_ms=105_000 + i * 5_000,
+                              force=True, fetch=True)
+        folded += sum(1 for e in ev if e["kind"] == "task_run_failed")
+    check("four repeats inside the cooldown raise no event at all", folded == 0, f"{folded}")
+    check("the folded repeats are counted, not forgotten",
+          stC["tasks"]["tsk_demo"]["anomalySuppressed"]["task_run_failed"] == 4,
+          f"{stC['tasks']['tsk_demo'].get('anomalySuppressed')}")
+    check("a still-failing task keeps its failure streak for the review trigger",
+          stC["tasks"]["tsk_demo"]["failureStreak"] == 5,
+          f"{stC['tasks']['tsk_demo']['failureStreak']}")
+    ledC.append(run("c9", "failed", "", err="Connection refused"))
+    open_ms = 105_000 + 30 * 60_000 + 1_000
+    ev, stC = mod.collect(cfgC, state=stC, now_ms=open_ms, force=True, fetch=True)
+    fails = [e for e in ev if e["kind"] == "task_run_failed"]
+    check("after the cooldown the failure reports again", len(fails) == 1, f"{len(fails)}")
+    check("that event says how many it folded",
+          bool(fails) and fails[0]["detail"].get("foldedRepeats") == 4
+          and "合并" in fails[0]["summary"], f"{fails and fails[0]['summary']}")
+    check("the folded counter is cleared once reported",
+          stC["tasks"]["tsk_demo"]["anomalySuppressed"]["task_run_failed"] == 0,
+          f"{stC['tasks']['tsk_demo'].get('anomalySuppressed')}")
+    ev2, _ = mod.collect(cfgC, state=stC, now_ms=open_ms + 5_000, force=True, fetch=True)
+    check("re-polling the run that reported it emits nothing",
+          [e for e in ev2 if e["kind"] == "task_run_failed"] == [],
+          f"{[e['kind'] for e in ev2]}")
+
+    # 5f. the gate must be the cooldown, not something that also hides real news:
+    # with the cooldown off, the same two failures are two events.
+    stD = {}
+    ledD = [run("d0")]
+    mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(ledD))
+    cfgD = {"task_review_every_runs": 6, "task_poll_seconds": 0,
+            "task_anomaly_cooldown_minutes": 0}
+    mod.collect(cfgD, state=stD, now_ms=100_000, force=True, fetch=True)
+    got = 0
+    for i in range(1, 3):
+        ledD.append(run(f"d{i}", "failed", "", err="502"))
+        ev, stD = mod.collect(cfgD, state=stD, now_ms=100_000 + i * 5_000,
+                              force=True, fetch=True)
+        got += sum(1 for e in ev if e["kind"] == "task_run_failed")
+    check("cooldown 0 disables the folding (two failures -> two events)", got == 2, f"{got}")
+
+    # 5g. folding is per kind: a failure must not swallow a silent-success report.
+    mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(ledC))
+    ev, stC = mod.collect(cfgC, state=stC, now_ms=open_ms + 6_000, force=True, fetch=True)
+    ledC.append(run("c10", "completed", ""))
+    ev, stC = mod.collect(cfgC, state=stC, now_ms=open_ms + 7_000, force=True, fetch=True)
+    check("a different kind is not folded behind task_run_failed",
+          [e["kind"] for e in ev if e["kind"] == "task_run_empty"] == ["task_run_empty"],
+          f"{[e['kind'] for e in ev]}")
+
     # 6. the review is asked for by itself after `every` runs, exactly once
     st2 = {}
     mod.fetch_tasks = lambda _cfg: ([T], "")
