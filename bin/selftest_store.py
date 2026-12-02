@@ -507,6 +507,119 @@ def live_concurrency(rounds=4):
           + (f" | {failures[:2]}" if failures else ""))
 
 
+# -------------------------- 3d. a holder that outlasts a single busy_timeout wait
+
+HOLD_WRITER = r"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import store
+conn = store.connect(sys.argv[2])
+with store.tx(conn):
+    conn.execute("INSERT INTO wakes(ts, reason, pending, high_medium, row_json)"
+                 " VALUES(?,?,?,?,?)", (time.time(), "long-holder", 0, 0, '{}'))
+    print("held", flush=True)     # the lock is ours; the parent now knows
+    time.sleep(float(sys.argv[3]))
+"""
+
+
+def write_outwaits_a_long_holder(hold_seconds=6.5):
+    """A mirror write must survive a holder longer than one 5 s `busy_timeout`.
+
+    The wait is what this checks, so the number matters: 6.5 s is above the single
+    attempt `busy_timeout = 5000` allows and below `store.LOCK_WAIT_SECONDS`, so it
+    is red exactly when the retry is missing (`store.tx` used to issue `BEGIN
+    IMMEDIATE` once) and green whenever the write actually waits — including a fix
+    that instead raises the timeout. It costs 6.5 s and does not depend on how busy
+    the machine is, unlike `3b`, which needs a real import to be slow to see this.
+
+    The failure it reproduces is a *lost write*: measured 2026-12-03, the one-time
+    import held the write lock 19.35 s, and the other modules' `BEGIN IMMEDIATE`
+    raised `database is locked` after 5 s; `mirror()` swallowed it and the file was
+    written anyway, so the database and the files disagreed.
+    """
+    tmp = tempfile.mkdtemp(prefix="hold-")
+    db = os.path.join(tmp, "hold.db")
+    mode_path = os.path.join(tmp, "store-mode.json")
+    fail_log = os.path.join(tmp, "store.log")
+    setup = store.connect(db)
+    with store.tx(setup):
+        # Seeded, or `live_conn` would import the live files (20 MB) before writing,
+        # and this check would be measuring the import instead of the wait.
+        setup.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('seeded_at', '1')")
+    setup.close()
+    holder_py = os.path.join(tmp, "holder.py")
+    with open(holder_py, "w", encoding="utf-8") as fh:
+        fh.write(HOLD_WRITER)
+    proc = subprocess.Popen([sys.executable, holder_py, BIN, db, str(hold_seconds)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    result, landed, waited, dropped, error = None, 0, 0.0, False, ""
+    try:
+        ready = proc.stdout.readline().strip()
+        if ready != "held":
+            error = f"the holder never took the lock: {ready!r}"
+            raise RuntimeError(error)
+        saved = (store.DB_PATH, store.MODE_PATH, store.FAIL_LOG)
+        store.DB_PATH, store.MODE_PATH, store.FAIL_LOG = db, mode_path, fail_log
+        store.close()
+        try:
+            t0 = time.time()
+            result = store.mirror("scan", store.write_health, {"ts": time.time(), "ok": True})
+            waited = time.time() - t0
+        finally:
+            store.DB_PATH, store.MODE_PATH, store.FAIL_LOG = saved
+            store.close()
+        proc.wait(timeout=60)
+        conn = store.connect(db)
+        landed = conn.execute("SELECT COUNT(*) FROM health").fetchone()[0]
+        conn.close()
+        if os.path.exists(fail_log):
+            dropped = "locked" in open(fail_log, encoding="utf-8").read()
+    except Exception as exc:  # noqa: BLE001 — a check reports, it does not raise
+        error = error or f"{type(exc).__name__}: {exc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    check(f"a write outwaits a {hold_seconds:g}s lock holder instead of being dropped",
+          result == 1 and landed == 1 and not dropped and waited >= 5.5 and not error,
+          (f"mirror returned {result!r}, health rows={landed}, waited {waited:.2f}s, "
+           f"store.log says locked={dropped}" + (f", {error}" if error else "")))
+
+    # The other half of the contract: the wait is a *deadline*, not an infinite hang.
+    # Same holder, deadline shortened below one `busy_timeout` attempt, so the mirror
+    # must give up, log it, and leave the file alone — the documented last resort.
+    proc = subprocess.Popen([sys.executable, holder_py, BIN, db, str(hold_seconds)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    gave_up_in, gave_up, error = 0.0, False, ""
+    try:
+        if proc.stdout.readline().strip() != "held":
+            error = "the holder never took the lock"
+            raise RuntimeError(error)
+        saved = (store.DB_PATH, store.MODE_PATH, store.FAIL_LOG, store.LOCK_WAIT_SECONDS)
+        store.DB_PATH, store.MODE_PATH, store.FAIL_LOG, store.LOCK_WAIT_SECONDS = (
+            db, mode_path, os.path.join(tmp, "short.log"), 0.5)
+        store.close()
+        try:
+            t0 = time.time()
+            got = store.mirror("scan", store.write_health, {"ts": time.time() + 1, "ok": True})
+            gave_up_in = time.time() - t0
+            gave_up = got is None
+        finally:
+            (store.DB_PATH, store.MODE_PATH, store.FAIL_LOG,
+             store.LOCK_WAIT_SECONDS) = saved
+            store.close()
+    except Exception as exc:  # noqa: BLE001
+        error = error or f"{type(exc).__name__}: {exc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    check("the wait is a deadline: a stuck holder makes the mirror give up, not hang",
+          gave_up and gave_up_in < 20 and not error,
+          f"gave up after {gave_up_in:.2f}s, returned {gave_up and 'None' or 'a result'}"
+          + (f", {error}" if error else ""))
+
+
 # -------------------------------------------------------- 4. write amplification
 
 
@@ -1100,6 +1213,8 @@ def main(argv):
     live_concurrency()
     print("== 3c. temporary names are per-writer")
     unique_temp_names()
+    print("== 3d. a write outwaits a lock holder")
+    write_outwaits_a_long_holder()
     print("== 4. write amplification")
     write_amplification()
     print("== 5. per-module mirror round-trip")

@@ -45,6 +45,9 @@
   （新建库直接就是这个设置）；之后的瘦身可用 `PRAGMA incremental_vacuum` 增量回收。
   它要求此刻没有别的写入，跑完顺手 `--check-consistency`。
 - **WAL 与 checkpoint**：`journal_mode=WAL`、`busy_timeout=5000`、`synchronous=NORMAL`
+  （`busy_timeout` 只是**一次**尝试的上限：`tx()` 会重试到 `LOCK_WAIT_SECONDS`=60 s。
+  一次导入可以合法持写锁超过 5 s，而 5 s 就放弃会让另一个进程的 `mirror()` 吞掉异常、
+  只写文件不写库——即库与文件漂移；为什么是 60 s 见 `bin/store.py` 该常量注释）
   （`kill -9` 不丢已提交事务；与旧的整份 `os.replace` 同级，OS 崩溃可能丢最后几条）。
   每个进程退出即关闭连接，SQLite 在最后一个连接关闭时 checkpoint 并把 `-wal` 删掉——
   这就是"看不到 `-wal` 文件"的原因，**不是 checkpoint 被关掉了**；长寿连接仍有 1000 页
@@ -58,6 +61,7 @@
 | 瘦身保留身份（id/kind/会话/时间戳/折叠链），删除的行仍判丢写 | 7 |
 | 瘦身后卡片字段逐字段不变，只丢正文；瘦身行大小不再随正文增长 | 9 |
 | 库领先文件=正常，文件领先库=丢写（保留不弄瞎该判据） | 6 |
+| 持锁超过一次 `busy_timeout` 的写者会等到并落地，不丢写；上限到期则放弃并记日志 | 3d |
 
 ```bash
 python3 bin/store.py --retain --dry-run     # 先看要动多少行、能省多少字节

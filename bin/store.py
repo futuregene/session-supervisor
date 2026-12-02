@@ -176,9 +176,10 @@ def connect(path=None, create=True):
     """Open the store with the pragmas a second writer needs to not fail.
 
     `journal_mode=WAL` lets the 30 s scanner and a wake turn read while the other
-    writes; `busy_timeout=5000` turns "database is locked" into "wait for the other
-    transaction" — the failure this assertion exists for is a scan that quietly stops
-    landing its state. `synchronous=NORMAL` is the documented pairing with WAL: it
+    writes; `busy_timeout=5000` makes one attempt at the write lock wait instead of
+    failing (`tx()` retries those attempts until `LOCK_WAIT_SECONDS`, because a
+    single attempt is not a bound on how long a legitimate holder takes) — the
+    failure this is all for is a scan that quietly stops landing its state. `synchronous=NORMAL` is the documented pairing with WAL: it
     survives a process crash (`kill -9`, which is the case measured here) and only
     risks the last commits on an OS crash, which is the trade the old `os.replace`
     of a whole JSON file already made (it never fsynced either).
@@ -203,6 +204,28 @@ def connect(path=None, create=True):
     return conn
 
 
+#: How long one writer keeps trying to take the write lock before it gives up.
+#:
+#: `busy_timeout = 5000` (set in `connect`) is the wait for *one* attempt. It is not
+#: a bound on how long a legitimate holder can take, and the one-time import is the
+#: proof: seeding the store from the live files is 16,636 statements / 20 MB, measured
+#: at 0.27 s on an idle disk and **19.35 s** while the machine was doing heavy I/O.
+#: When the cap expired the other two modules' `BEGIN IMMEDIATE` raised
+#: `database is locked`, `mirror()` swallowed it (the file was still written), and the
+#: database silently drifted from the legacy files — the exact failure the store
+#: migration is not allowed to have (`logs/store.log`, 2026-12-03 05:57:51).
+#:
+#: So the wait is retried until this deadline, which is 3× the worst hold measured.
+#: It stays a deadline on purpose: a writer stuck behind a truly hung holder must
+#: fail loudly (and leave a `mirror failed` line) rather than hang a scan forever.
+LOCK_WAIT_SECONDS = 60.0
+
+
+def _lock_error(exc):
+    """True for SQLITE_BUSY / SQLITE_LOCKED raised because someone else writes."""
+    return isinstance(exc, sqlite3.OperationalError) and "lock" in str(exc).lower()
+
+
 @contextmanager
 def tx(conn):
     """One write transaction that waits instead of failing when another writer holds it.
@@ -211,8 +234,21 @@ def tx(conn):
     same work fails immediately with SQLITE_BUSY if another connection got there
     first and the transaction has to upgrade its lock — which is exactly how
     `busy_timeout` ends up looking useless under concurrency.
+
+    `BEGIN IMMEDIATE` is retried, not issued once: `busy_timeout` bounds a single
+    attempt at 5 s, and a holder can legitimately take longer (see
+    `LOCK_WAIT_SECONDS`). Retrying is what makes "waits instead of failing" true.
+    Nothing has run before the lock is taken, so a retry cannot repeat work.
     """
-    conn.execute("BEGIN IMMEDIATE")
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            break
+        except sqlite3.OperationalError as exc:
+            if not _lock_error(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)  # each attempt already blocked for `busy_timeout`
     try:
         yield conn
     except BaseException:
