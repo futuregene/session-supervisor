@@ -256,3 +256,18 @@ add/add 同样的行必然冲突，最后是我那条**改成纯核验**才算�
   补发后 `deferred-sends.jsonl` 应自动清空，顺手核一眼。
 - **为什么值得记**：这个闸的前提是"消息会在对方的 run 结束后才被读到"。中断留下的 run **永远不会结束**，
   前提失效而判据不变——结果是把"对方已经死了"读成"对方很忙"，而且不会有任何报错。
+
+## 一次 shell 调用里静默超过 ~5 分钟，run 会被判成「interrupted」
+
+- **事实（源码）**：`cli/src/rpc.rs:136` 把 `stream_idle_timeout` **硬编码为 300 秒**；
+  `:1107` 处 `tokio::time::timeout(self.stream_idle_timeout, stream.message())` 一旦超时就返回
+  `"Event stream timed out waiting for an event"`，`future run` 随即退出（实测日志里是 `exit:1`）。
+  工具长跑期间 Agent **不产生流事件**，所以"一个工具调用里 `sleep` 500 秒"必然撞上这条闸。
+- **可观测到的后果**：目标会话的记录会出现 `Tool execution lost — the Agent was interrupted after this
+  shell call was issued and before its result was recorded`，且 `isStreaming` 之后停在 true
+  （见上一节），派工因此停摆而没有任何一步报错。
+- **未验证的部分（别当成因果结论）**：`exit:1` 之后 run 是**继续跑**还是**被取消**，两种都观测到过——
+  A23 那次是"客户端断了、服务端继续跑"；本节这次会话里的记录却是 lost。所以能下的判据只有一条：
+  **发出去的 run 里不要有 >4 分钟的静默**，而不是"超时一定杀 run"。
+- **对策**：给别的会话的 brief 里，等待一律写成 **≤240 秒一段的轮询**（`sleep 10` 循环、到点返回
+  `waited Ns` 再发起下一段），不要写一个 `sleep 500` 的长等待；自己巡检时同理。
