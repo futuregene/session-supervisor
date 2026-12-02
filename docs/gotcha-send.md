@@ -242,3 +242,17 @@ add/add 同样的行必然冲突，最后是我那条**改成纯核验**才算�
   它会以 `FileNotFoundError: 'act'` 红（实测 exit 1）。
 - **为什么值得记**：这是"白名单漏一项"的典型形态——**不报错、不显眼**，直到某天值恰好不是文件路径
   才崩，而在此之前它已经静默地降低了好几轮转达的强度。
+
+## 被中断的 run 会留下 `isStreaming=true`：闸把"死"读成"忙"，而补发永远不会自愈
+
+- **坑**：run 被中断（host 重启、或记录里最后一条是 `Tool execution lost — the Agent was interrupted
+  after this shell call was issued`）时，run 直接结束、没有收尾消息，但 `future session status <id>`
+  的 `isStreaming` **仍停在 true**，而进程表里已经没有 `future run --session <id>`。
+  于是 `send.py` 判 "target mid-run"、退出码 3、落 `state/deferred-sends.jsonl`；
+  **下一轮唤醒读到的是同一个 true，再下一轮也是** ⇒ 这条补发永不发生，那张派工无声烂掉。
+- **判据**：不要只读 `isStreaming` 就断定"真在跑"。再加一条 `ps -eo pid,etime,command | grep "<session-id>"`
+  ——有 `future run --session <id>` 才是活的；没有、且最后记录是 lost-tool-result，就是死 run 的假 busy。
+  此时用 `--force` 补发（它只是越过闸，**不会打断**任何东西：真活着的会话里那条消息排在它后面）。
+  补发后 `deferred-sends.jsonl` 应自动清空，顺手核一眼。
+- **为什么值得记**：这个闸的前提是"消息会在对方的 run 结束后才被读到"。中断留下的 run **永远不会结束**，
+  前提失效而判据不变——结果是把"对方已经死了"读成"对方很忙"，而且不会有任何报错。
