@@ -155,6 +155,39 @@ def active_session_ids(now=None) -> list:
             if now_ms - (v.get("lastUpdMs") or 0) < ACTIVE_WINDOW * 1000]
 
 
+def workspace_key(path: str) -> str:
+    """One file-system identity per directory, so `.` and its absolute path are one tree.
+
+    Measured 2026-12-03: one session's registry cwd was `.`, the supervisor's own
+    workspace was appended as an absolute path, and the same tree was scanned twice —
+    the report said "工作区 7 个" and the same 9 findings counted as 18. The duplicate
+    broke the one metric this task is judged by (remaining findings falling week over
+    week), so identity here is the resolved directory, never the spelling.
+
+    A relative path is resolved against *this* process's cwd: the registry stores what
+    the session was started with, and nothing else records the base it was relative to.
+    """
+    return os.path.realpath(path)
+
+
+def unique_workspaces(paths) -> list:
+    """Deduplicate by `workspace_key`, keeping the first occurrence, in absolute form.
+
+    Every workspace this script reports or scans comes through here, so the report can
+    only ever carry one heading per tree.
+    """
+    seen, out = set(), []
+    for path in paths:
+        if not path:
+            continue
+        key = workspace_key(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return out
+
+
 def cwds_of(session_ids: list) -> list:
     """Workspaces of those sessions, via the session registry.
 
@@ -175,9 +208,11 @@ def cwds_of(session_ids: list) -> list:
     seen, out_cwds = set(), []
     for sid in session_ids:
         cwd = by_id.get(sid)
-        if cwd and cwd not in seen and os.path.isdir(cwd):
-            seen.add(cwd)
-            out_cwds.append(cwd)
+        if cwd and os.path.isdir(cwd):
+            key = workspace_key(cwd)
+            if key not in seen:
+                seen.add(key)
+                out_cwds.append(key)
     return sorted(out_cwds)
 
 
@@ -602,6 +637,35 @@ def selftest() -> int:
                   + (" — off by one, `ENTRY` is matching the blank line above" 
                      if entry_lines == [2] else ""))
             ok = False
+        # One directory is one workspace, however it was spelled. The dreaming run on
+        # 2026-12-03 passed `.` and the absolute path; the tree was scanned twice and
+        # the report doubled both the workspace count and the finding count. The probe
+        # runs the real CLI from inside the fixture, because resolving a relative path
+        # is the thing under test — calling the helper directly would pass on a guess.
+        script = os.path.abspath(__file__)
+        once = subprocess.run([sys.executable, script, "--workspace", ws,
+                               "--no-report", "--json"],
+                              capture_output=True, text=True, cwd=ws)
+        twice = subprocess.run([sys.executable, script, "--workspace", ".",
+                                "--workspace", ws, "--no-report", "--json"],
+                               capture_output=True, text=True, cwd=ws)
+        try:
+            once_d, twice_d = json.loads(once.stdout), json.loads(twice.stdout)
+        except Exception as exc:  # noqa: BLE001
+            print(f"selftest FAIL: workspace dedupe probe printed no JSON ({exc}): "
+                  f"{twice.stderr[-300:]}")
+            ok = False
+        else:
+            want_ws = [os.path.realpath(ws)]
+            if twice_d["workspaces"] != want_ws:
+                print(f"selftest FAIL: `.` and the absolute path were read as "
+                      f"{len(twice_d['workspaces'])} workspaces: {twice_d['workspaces']}")
+                ok = False
+            elif twice_d["summary"]["total"] != once_d["summary"]["total"]:
+                print(f"selftest FAIL: the same directory passed as `.` and as its "
+                      f"absolute path yields {twice_d['summary']['total']} findings, "
+                      f"once yields {once_d['summary']['total']}")
+                ok = False
         # A checkout that lags its remote reports old text as current, so the reader has
         # to be told which tree produced the findings (2026-11-30: life-journal's shared
         # checkout was 54 commits behind and 20 already-re-checked entries came back as
@@ -671,12 +735,17 @@ def main() -> int:
     if a.selftest:
         return selftest()
 
-    workspaces = a.workspace or [w for w in cwds_of(active_session_ids()) if has_memory(w)]
-    if not a.workspace:
+    if a.workspace:
+        # Normalized and deduplicated here too: the same directory passed twice (or as
+        # `.` and as its absolute path) is one workspace, scanned once.
+        workspaces = unique_workspaces(a.workspace)
+    else:
+        candidates = [w for w in cwds_of(active_session_ids()) if has_memory(w)]
         # The supervisor's own memory is never in the session registry (scan skips
         # itself), and it is the one store this task may edit directly.
-        if has_memory(WATCH) and WATCH not in workspaces:
-            workspaces.append(WATCH)
+        if has_memory(WATCH):
+            candidates.append(WATCH)
+        workspaces = unique_workspaces(candidates)
     if not workspaces:
         print("no workspace with memory in the active window", file=sys.stderr)
         return 2
