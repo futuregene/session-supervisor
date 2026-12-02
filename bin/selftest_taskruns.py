@@ -533,6 +533,27 @@ def main() -> int:
     check("a normalized prefix that matches two tasks is ambiguous",
           got9 is None and len(amb9c) == 2, f"{got9} {amb9c}")
 
+    # 14. A command task (no prompt, just a shell line) reviews at `low`, so a
+    # 5-second deliverer does not wake this session every 12 h to read "exit 0" x2800.
+    # A window with a failed run keeps medium — then the review has an action in it.
+    C = dict(T, action="command", command="true", prompt="")
+    for label, ledger, want in (
+            ("all green", [run("c1"), run("c2"), run("c3")], "low"),
+            ("one failed", [run("c1"), run("c2"), run("c3", "failed", err="502")], "medium"),
+    ):
+        st14 = {}
+        mod.fetch_tasks = lambda _cfg: ([C], "")
+        mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed([run("c0")]))
+        mod.collect({"task_review_every_runs": 3, "task_poll_seconds": 0}, state=st14,
+                    now_ms=1_000, force=True, fetch=True)  # baseline
+        mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed([run("c0")] + ledger))
+        ev14, st14 = mod.collect({"task_review_every_runs": 3, "task_poll_seconds": 0},
+                                 state=st14, now_ms=2_000, force=True, fetch=True)
+        rev14 = [e for e in ev14 if e["kind"] == "task_review"]
+        check(f"command task review ({label}) is {want}",
+              [e["priority"] for e in rev14] == [want],
+              f"{[(e['kind'], e['priority']) for e in ev14]}")
+
     print(f"\n{'ALL OK' if not FAILS else str(len(FAILS)) + ' FAILED'}")
     return 0 if not FAILS else 1
 

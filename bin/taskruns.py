@@ -396,9 +396,18 @@ def collect(cfg=None, state=None, now_ms=None, force=False, fetch=True):
                        say=lambda *_: None)
             except Exception as e:  # noqa: BLE001 — never block the event on this
                 print(f"taskruns: digest for {tid} failed: {e}", file=sys.stderr)
+            # A *command* task has no prompt to rewrite: its whole review is "does
+            # the command still exit 0", and its digest is the same line repeated.
+            # `mesh-deliver` runs every 5 s, so a medium review there is due every
+            # 12 h with ~2 800 identical green rounds — one wake per half day to read
+            # nothing. Keep the review (a stalled deliverer must still surface) but
+            # let it ride the heartbeat at `low`; a window that contains a failed run
+            # keeps medium, because then there is something to act on.
+            cmd_only = (t.get("action") or "") == "command" or bool(t.get("command"))
+            review_prio = "low" if (cmd_only and fails == 0) else "medium"
             events.append({
                 "id": task_review_event_id(tid, runs_since, now_ms),
-                "kind": "task_review", "priority": "medium",
+                "kind": "task_review", "priority": review_prio,
                 "sessionId": "", "sessionName": (t.get("name") or "")[:80],
                 "summary": f"定时任务『{(t.get('name') or '')[:24]}』{why_review}"
                            + (f"（其中 {fails} 次失败）" if fails else ""),
