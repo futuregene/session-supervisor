@@ -69,7 +69,24 @@ ACTIVE_WINDOW = 24 * 3600
 # `future-os/FUTURE.md` was reported at 6 while it physically sits on line 7, and a
 # dispatch brief inherited that wrong number). Only the position was wrong; capacity
 # and staleness never look at line numbers, so the verdicts were unaffected.
-ENTRY = re.compile(r"^[ \t]*[-*]\s+\[(?P<title>[^\]]+)\]\((?P<dest>[^)]+)\)", re.M)
+# Two shapes are entries, and the link is optional:
+#     - [标题](.future/memory/话题.md) — 一句话结论 (YYYY-MM-DD)    ← 索引行
+#     - [user] 一句事实 (YYYY-MM-DD)                              ← 内联条目
+# The second is the convention's own wording ("a short user-requested fact may go
+# inline as a [user] entry"). It used to fall outside this regex entirely — the
+# link was mandatory — so `undated-entry`, `stale-entry` and `duplicate-title`
+# never looked at it: not a wrong verdict, a whole input class the checker did not
+# read at all. Found 2026-12-04 by feeding an inline `[user]` line dated 33 days
+# back and getting no finding, while the linked line of the same age next to it was
+# reported. `dest` stays how every consumer tells the two shapes apart: it is None
+# for an inline entry, which is also why those take no part in dead-link / dest dedupe.
+ENTRY = re.compile(
+    r"^[ \t]*[-*]\s+\[(?P<title>[^\]]+)\]"
+    r"(?:\((?P<dest>[^)]+)\))?", re.M)
+# `[user]` is a tag on the inline shape, not a title: the entry's identity is the
+# fact written after it. Its age is deliberately not a `stale-entry` trigger — see
+# the exemption in `check_index` and the matching note in `docs/dreaming.md`.
+USER_TAGS = {"user"}
 DATE = re.compile(r"\((\d{4}-\d{2}-\d{2})\)")
 ANY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # A supersession is an act, not a word: the line must both say that something was
@@ -306,26 +323,55 @@ def check_index(ws: str, now_date: datetime.date) -> list:
     dests = {}
     for m in entries:
         line_no = text[:m.start()].count("\n") + 1
-        title, dest = m.group("title").strip(), m.group("dest").strip()
+        title = m.group("title").strip()
+        dest = (m.group("dest") or "").strip()
         tail = text[m.end():text.find("\n", m.end())]
+        if not dest:
+            # `- [ ] 待办` / `- [x] 已完成` are markdown checkboxes, not memory
+            # entries: the bracket is empty or a tick. No FUTURE.md in use has one
+            # (checked 2026-12-04), but with the link now optional they would
+            # otherwise enter the loop and be reported as undated entries.
+            if not title or title.lower() == "x":
+                continue
+            fact = DATE.sub("", tail).strip(" \t—–-·:：")
+            label = f"[{title}] {fact}" if fact else f"[{title}]"
+        else:
+            fact, label = "", title
         if not DATE.search(tail):
             out.append(finding(ws, "undated-entry", "FUTURE.md", "info",
-                               f"条目「{title[:40]}」没有 (YYYY-MM-DD) —— 无法被「7 天复核」规则命中", line_no))
+                               f"条目「{label[:40]}」没有 (YYYY-MM-DD) —— 无法被「7 天复核」规则命中", line_no))
         else:
             d = DATE.search(tail).group(1)
             try:
                 age = (now_date - datetime.date.fromisoformat(d)).days
             except ValueError:
                 age = 0
-            if age > STALE_DAYS:
+            # An inline `[user]` entry is a fact the user explicitly asked to be
+            # remembered — a preference, an address, a signup detail. The 7-day rule
+            # means "re-check before relying on it", and there is nothing to re-run
+            # and no source that could supersede it, so its age says nothing about
+            # whether it still holds. Measured 2026-12-04: the five such entries
+            # across three workspaces (up to 95 days old) are all still true, and
+            # reporting them every night would only teach the reader to skip
+            # `stale-entry`. The exemption is one tag, not the whole inline shape: a
+            # `- [某条目] …` without a link still gets the age check, which the
+            # selftest pins in both directions.
+            if age > STALE_DAYS and not (not dest and title.lower() in USER_TAGS):
                 out.append(finding(ws, "stale-entry", "FUTURE.md", "info",
-                                   f"「{title[:40]}」已 {age} 天未复核（{d}）—— 依赖前要重核，而不是删除", line_no))
+                                   f"「{label[:40]}」已 {age} 天未复核（{d}）—— 依赖前要重核，而不是删除", line_no))
         if dest and not dest.startswith(("http://", "https://", "#")):
             target = os.path.normpath(os.path.join(ws, dest))
             if not os.path.exists(target):
                 out.append(finding(ws, "dead-link", "FUTURE.md", "action",
                                    f"「{title[:40]}」指向不存在的 {dest}", line_no))
-        titles.setdefault(title, []).append(line_no)
+        # Inline entries carry no dest, so they take part in title dedupe only —
+        # never in dest dedupe and never as a dead link. Their bracket is a tag
+        # (`user`), so what gets deduped is the fact text: keying on the literal
+        # `[user]` would report every pair of unrelated user facts as one title
+        # used twice.
+        key = title if dest else (label if fact else None)
+        if key:
+            titles.setdefault(key, []).append(line_no)
         if dest:
             dests.setdefault(dest, []).append(line_no)
     for title, at in titles.items():
@@ -719,6 +765,41 @@ def selftest() -> int:
             if got != {"info"}:
                 print(f"selftest FAIL: a lagging checkout changed findings: {got}")
                 ok = False
+        # Inline entries (`- [user] 一句事实 (日期)`, no link) must be read at all.
+        # Before 2026-12-04 `ENTRY` required `[title](dest)`, so this shape never
+        # entered the loop and `undated-entry` / `stale-entry` / `duplicate-title`
+        # could not see it — a probe with an inline `[user]` line dated 33 days back
+        # produced no finding while the linked line of the same age beside it was
+        # reported. Three properties are pinned, and putting `ENTRY` back to the
+        # link-only form turns this whole block red: the third case by losing the
+        # match, the first by losing the duplicate-title that proves the line was
+        # read (its "no stale" half is only meaningful once the entry is recognised).
+        #   1. an inline entry is an entry (title dedupe sees it), but a `[user]` one
+        #      is exempt from the 7-day rule;
+        #   2. with no date it is reported by `undated-entry`, tag or not;
+        #   3. a non-`user` inline entry still gets the age check — the exemption is
+        #      one tag, not the whole inline shape.
+        old = (datetime.date.today() - datetime.timedelta(days=33)).isoformat()
+        inline_cases = [
+            ("[user] 带旧日期：不报 stale，但确实被读入（重复标题可见）",
+             [f"- [user] 稳定事实 ({old})", f"- [user] 稳定事实 ({old})"],
+             {"stale-entry": False, "undated-entry": False, "duplicate-title": True,
+              "dead-link": False, "duplicate-link": False}),
+            ("[user] 无日期：必须报 undated-entry",
+             ["- [user] 稳定事实"],
+             {"undated-entry": True, "stale-entry": False}),
+            ("内联非 user 带旧日期：必须报 stale-entry",
+             [f"- [某条目] 一句说明 ({old})"],
+             {"stale-entry": True, "undated-entry": False}),
+        ]
+        for label, rows, want in inline_cases:
+            open(fut, "w", encoding="utf-8").write("# Index\n\n" + "\n".join(rows) + "\n")
+            got = {x["kind"] for x in check_index(ws, datetime.date.today())}
+            for kind, expect in want.items():
+                if (kind in got) != expect:
+                    print(f"selftest FAIL: inline {label}: expected {kind}={expect}, "
+                          f"got kinds={sorted(got)}")
+                    ok = False
     print("selftest ok" if ok else "selftest FAILED")
     return 0 if ok else 1
 
