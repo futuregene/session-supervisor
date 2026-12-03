@@ -70,10 +70,13 @@
 > （`bin/monitor_roll.py` 的 `mesh_handover`，`config.json:mesh_handover` 可关；别名由别的会话
 > 持有时它只报告、不抢）。
 
-> **先读这次唤醒迟到了多久。** `logs/scan.log` 里的 `resync scan (gap Ns > 300s)` 与
+> **先读这次唤醒迟到了多久。** `logs/scan.log` 里的 `resync scan (gap Ns > 阈值)` 与
 > `[blind] recovered after N failing scans (起 → 止)` 是**上一段空窗的欠账提示**，不是日志噪声：
 > 出现了就先算清"瞎了多久、为什么"，再处置事件。三种静默判据不同，"机器关着"只是其中一种、且要先证：
-> 机器看 `last reboot` / `who -b` 与 `pmset -g log | grep -E "Sleep|Wake"`（没有 `Sleep` 行＝没睡过）；
+> 机器看 `last reboot` / `who -b` 与 `pmset -g log | grep -E "Sleep|Wake"`（没有 `Sleep` 行＝没睡过）——
+> **`last reboot` 读最近一条，不是当天第一条**：一天内可以重启多次，只读第一条会把后一次误判成"扫描器没推进"；
+> macOS 再看 `/Library/Logs/DiagnosticReports/.contents.panic` 的 `panic_string`
+> （`compressor` 到 100% + `watchdog timeout` ＝ 内存耗尽，不是扫描器的错）；
 > 守护看 `logs/watchd.log` 的 `start pid=` 行，以及那一段有没有 `already running`（整段没有＝launchd 没加载）；
 > CLI 看 `grep -c "session list failed" logs/scan.log` 与该错误的首末时刻。
 > `reports/blind.md` 的"连续 N 次"按**同一错误串**连计，错误一变就归零，恢复后一次异串失败就会把
