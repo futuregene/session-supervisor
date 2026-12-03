@@ -579,3 +579,14 @@ was recorded」。
 
 **为什么值得记**：它与上面那条 `CARGO_TARGET_DIR` 是同一个病——被验证的产物不是你以为的那份，而两次输出
 看上去都像正常测试结果。曾经把「还原了仍报红」读成「修复没生效」，多绕一轮才查到这里。
+
+### `session transcript` 用错 id 时退出码仍是 0 ——「0 条记录」不等于会话不存在
+
+- 事实：`future session transcript --session <id>` 只认**完整 uuid**；给前缀或失效 id 时打印
+  `session not found — pass a valid session_id` 并 **exit 0**。而 `future session status <前缀>` 接受前缀——
+  两个子命令对 id 的要求不一致，所以「status 查得到」推不出「transcript 查得到」。
+- 后果：`bin/peek.py <短 id>` 会把它当空输出、`--counts` 里取不到 `nextCursor`，于是打印 `of 0 total`。
+  曾有会话因此被判成「已删除」并据此重复开了一场同样的调研——那场 run 是白付的。来由见 `.future/memory/`。
+- 判据：看到 `of 0 total` 先跑 `future session status <id>`；status 有而 transcript 空 ⇒ 是 id 形态问题，不是会话没了。
+- 已加固（`bin/peek.py`）：非 uuid 先用 `session list --json` 前缀解析（0 条 / 多条都非零退出）；
+  任何 transcript 输出含 `session not found` 就直接 `exit 1`，不再把它读成 `0`。
