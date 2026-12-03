@@ -56,6 +56,7 @@ abandon a live run), and keeps the old id if creating a new session fails.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -212,6 +213,80 @@ def future(args, timeout=60):
         return 127, "", str(exc)
 
 
+def run_cmd(argv, timeout=20):
+    """Run a non-`future` binary the same way `future()` does (resolved PATH)."""
+    exe = shutil.which(argv[0], path=tool_path())
+    if not exe:
+        return 127, "", f"{argv[0]} not found on PATH"
+    try:
+        p = subprocess.run([exe] + list(argv[1:]), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           env={**os.environ, "PATH": tool_path()})
+        return p.returncode, p.stdout, p.stderr
+    except Exception as exc:  # noqa: BLE001
+        return 127, "", str(exc)
+
+
+def mesh_alias():
+    try:
+        cfg = json.load(open(CFG_PATH, encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    return cfg.get("mesh_agent_alias") or "supervisor"
+
+
+def mesh_handover(old_id, new_id):
+    """Point the supervisor's life-mesh alias at `new_id`; best-effort.
+
+    `life-mesh deliver` (the `mesh-deliver` task) wakes whichever session the
+    agent id names: agent id -> `future run --session <id>`. Here the agent id
+    *is* the session id, so a roll that only moves `state/monitor_session.txt`
+    leaves cross-device messages going to the retired session — which keeps
+    waking it and keeps it acting as a second supervisor. Measured 2026-12-03:
+    the alias stayed on a session archived the day before, and the wake step's
+    own inbox pull read a different identity entirely.
+
+    Never raises and never blocks the roll: every failure comes back as a
+    sentence for the journal, naming the command that fixes it by hand.
+    """
+    try:
+        cfg = json.load(open(CFG_PATH, encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    if cfg.get("mesh_handover", True) is False:
+        return ""
+    alias = mesh_alias()
+    rc, out, err = run_cmd(["life-mesh", "list", "--json"])
+    if rc != 0:
+        return (f"mesh: 读注册表失败 rc={rc}（{err.strip()[:80]}），"
+                f"@{alias} 未移交——手工 `life-mesh list --json` 核一次")
+    try:
+        items = json.loads(out)
+    except ValueError:
+        return f"mesh: 注册表回复不可解析，@{alias} 未移交"
+    live = [a for a in items if isinstance(a, dict) and not a.get("left")]
+    owner = next((a.get("agent_id") for a in live
+                  if a.get("alias") == alias and a.get("agent_id")), None)
+    if owner == new_id:
+        return ""
+    if owner and owner != old_id:
+        # Somebody bound the alias to a session this roll is not replacing.
+        # Moving it would cut that session's messages off, so only report.
+        return (f"mesh: @{alias} 由 `{owner[:8]}` 持有（不是被轮换的会话），未动——"
+                f"要移交就 `life-mesh leave --agent {owner}` 后 register")
+    if owner:
+        rc, _out, err = run_cmd(["life-mesh", "leave", "--agent", owner])
+        if rc != 0:
+            return (f"mesh: @{alias} 仍由 `{owner[:8]}` 持有——leave 失败 rc={rc}"
+                    f"（{err.strip()[:80]}），手工 `life-mesh leave --agent {owner}`")
+    rc, _out, err = run_cmd(["life-mesh", "register", "--agent", new_id,
+                             "--alias", alias], timeout=30)
+    if rc != 0:
+        return (f"mesh: 注册新会话失败 rc={rc}（{err.strip()[:80]}）——@{alias} 现在空着，"
+                f"收件会丢；手工 `life-mesh register --agent {new_id} --alias {alias}`")
+    return f"mesh: @{alias} 已移交 `{old_id[:8]}` → `{new_id[:8]}`"
+
+
 def read_monitor():
     try:
         return open(MONITOR_FILE, encoding="utf-8").read().strip()
@@ -270,6 +345,14 @@ def append_journal(line):
             fh.write(line)
     except OSError:
         pass
+
+
+def report_mesh(note):
+    """Journal + roll log the handover outcome; an empty note means nothing to say."""
+    if not note:
+        return
+    log(note)
+    append_journal(f"- {time.strftime('%H:%M')} {note}。\n")
 
 
 def apply_manual(session_id):
@@ -695,6 +778,7 @@ def main(argv):
                     f"`future session reset {current} --keep-last {keep_last} "
                     f"--drop {RESET_DROP_KINDS} --yes`；id／名字／设置／侧栏位置不变，"
                     f"历史里的卡片与工具输出已丢弃（Agent 侧无损备份在 `~/.future/agent/session-backups/`）。\n")
+            report_mesh(mesh_handover(current, current))
             print(current)
             return 0
         reason = why
@@ -707,6 +791,7 @@ def main(argv):
                 f"- {time.strftime('%H:%M')} **原地压缩总管会话**（上下文 {pct:.1f}% ≥ "
                 f"{threshold:.0f}%）：不新建会话，对 `{current}` 请求 `future session compact`；"
                 f"下一次唤醒看是否降到阈值以下。\n")
+            report_mesh(mesh_handover(current, current))
             print(current)
             return 0
         reason = why
@@ -759,10 +844,13 @@ def main(argv):
         pass
     apply_manual(new_id)
 
+    mesh_note = mesh_handover(current, new_id)
+
     line = (f"- {time.strftime('%H:%M')} **轮换总管会话**（{reason or '强制'}）："
             f"旧 `{current}` → 新 `{new_id}`；{old_note}。"
             f"持久记忆在磁盘（journal/ reports/ .future/memory/）+ 仓库的 docs/，新会话按 turn.md 先读那些。\n")
     append_journal(line)
+    report_mesh(mesh_note)
     log(f"rolled {current} (context {pct:.1f}%, wakes {queries}) "
         f"reason={reason or 'forced'} -> {new_id}; archived old rc={archive_rc}")
     print(new_id)

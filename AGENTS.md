@@ -66,7 +66,9 @@
 > **收件人绑的是会话，不是工作区**：`life-mesh deliver`（`mesh-deliver` 定时任务）按
 > `agent → 会话` 绑定，用 `future run --session <那个会话>` 把消息送进去并标已读 ⇒
 > **轮换 `state/monitor_session.txt` 不会改收件人**，旧会话只要还被绑着就会继续被唤醒干活。
-> 谁绑着、怎么移交见 `.future/memory/mesh-identity.md`。
+> 谁绑着、怎么移交见 `.future/memory/mesh-identity.md`；**轮换与原地重置都会把别名移交给新会话**
+> （`bin/monitor_roll.py` 的 `mesh_handover`，`config.json:mesh_handover` 可关；别名由别的会话
+> 持有时它只报告、不抢）。
 
 > **先读这次唤醒迟到了多久。** `logs/scan.log` 里的 `resync scan (gap Ns > 300s)` 与
 > `[blind] recovered after N failing scans (起 → 止)` 是**上一段空窗的欠账提示**，不是日志噪声：

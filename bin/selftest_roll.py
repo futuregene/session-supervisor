@@ -509,8 +509,25 @@ check("and the target is the session just created",
 print("escape hatch 1: monitor_reset_in_place=false restores plain rolling")
 stub = rig(pct=90.0, extra_cfg={"monitor_reset_in_place": False,
                                 "monitor_compact_first": False})
-_rc, out = wake()
+mesh_calls = []
+
+
+def _fake_run(argv, timeout=20):
+    mesh_calls.append(list(argv))
+    if argv[:3] == ["life-mesh", "list", "--json"]:
+        return 0, "[]", ""
+    return 0, "", ""
+
+
+_saved_run_cmd = mr.run_cmd
+mr.run_cmd = _fake_run
+try:
+    _rc, out = wake()
+finally:
+    mr.run_cmd = _saved_run_cmd
 check("it rolls immediately", stub.created(), True)
+check("and the roll hands the mesh alias to the session it just created",
+      any(c[1:2] == ["register"] and "NEW-SESSION" in c for c in mesh_calls), True)
 check("without resetting", stub.resets(), [])
 check("without compacting", stub.compacted(), False)
 check("the new session is awaited", out.endswith("NEW-SESSION"), True)
@@ -528,6 +545,81 @@ _rc, _out = wake()
 keep = stub.resets()[0]
 check("the configured tail is passed to the reset",
       keep[keep.index("--keep-last") + 1], "5")
+
+print("mesh handover: the supervisor alias follows the roll")
+import json as _j  # noqa: E402
+
+
+def mesh_rig(owner, leave_rc=0, register_rc=0, cfg=None):
+    """Stub `run_cmd` so the handover never touches life-mesh, and count calls."""
+    calls = []
+
+    def fake_run(argv, timeout=20):
+        calls.append(list(argv))
+        if argv[:3] == ["life-mesh", "list", "--json"]:
+            agents = [] if owner is None else [
+                {"alias": (cfg or {}).get("mesh_agent_alias", "supervisor"),
+                 "agent_id": owner, "left": False}]
+            return 0, _j.dumps(agents), ""
+        if argv[:2] == ["life-mesh", "leave"]:
+            return leave_rc, "", "" if leave_rc == 0 else "leave boom"
+        if argv[1:2] == ["register"]:
+            return register_rc, "", "" if register_rc == 0 else "alias taken"
+        return 0, "", ""
+
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    _j.dump(cfg or {}, tmp)
+    tmp.close()
+    saved_run, saved_cfg = mr.run_cmd, mr.CFG_PATH
+    mr.run_cmd, mr.CFG_PATH = fake_run, tmp.name
+    return calls, (lambda: (setattr(mr, "run_cmd", saved_run),
+                            setattr(mr, "CFG_PATH", saved_cfg),
+                            os.unlink(tmp.name)))
+
+
+calls, done = mesh_rig(owner="NEW")
+check("alias already on the new session: no write",
+      (mr.mesh_handover("OLD", "NEW"), [c[1] for c in calls]), ("", ["list"]))
+done()
+
+calls, done = mesh_rig(owner="OLD")
+note = mr.mesh_handover("OLD", "NEW")
+check("the retired session is left, then the new one registered",
+      [c[1:] for c in calls],
+      [["list", "--json"], ["leave", "--agent", "OLD"],
+       ["register", "--agent", "NEW", "--alias", "supervisor"]])
+check("and the journal note says so", note.startswith("mesh: @supervisor 已移交"), True)
+done()
+
+calls, done = mesh_rig(owner="OLD", leave_rc=1)
+note = mr.mesh_handover("OLD", "NEW")
+check("a failed leave stops the handover instead of half-moving it",
+      [c[1] for c in calls], ["list", "leave"])
+check("and the note names the manual command", "life-mesh leave --agent OLD" in note, True)
+done()
+
+calls, done = mesh_rig(owner="SOMEONE-ELSE")
+note = mr.mesh_handover("OLD", "NEW")
+check("an alias bound elsewhere is reported, never stolen",
+      [c[1] for c in calls], ["list"])
+check("the note says it was left alone", "未动" in note, True)
+done()
+
+calls, done = mesh_rig(owner="OLD", cfg={"mesh_handover": False})
+check("the switch turns it off", (mr.mesh_handover("OLD", "NEW"), calls), ("", []))
+done()
+
+calls, done = mesh_rig(owner="OLD", cfg={"mesh_agent_alias": "boss"})
+mr.mesh_handover("OLD", "NEW")
+check("the alias name comes from config, not a constant",
+      calls[-1][-1], "boss")
+done()
+
+calls, done = mesh_rig(owner=None)
+mr.mesh_handover("OLD", "NEW")
+check("an empty registry still registers the new session",
+      calls[-1][:2], ["life-mesh", "register"])
+done()
 
 if FAILED:
     print("selftest_roll: FAILED")
