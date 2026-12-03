@@ -23,6 +23,22 @@
 # 解析不到：打印一行并退出 0（不要让唤醒回合失败），但把原因写清楚——不许静默。
 set -u
 
+# 2026-12-03：客户端从 `life-mesh` 换成了新栈的 `agent-mesh`（https 9627）。
+# 换栈之后 `life-mesh` 已不在本机任何 PATH 上（`find ~ -maxdepth 4 -name life-mesh` 为空），
+# 于是本脚本每次都走到"解析不到 agent id"那一支并退出 0——看起来像"没人给你发消息"，
+# 实际是 @supervisor 的真实未读消息在里面躺了 3.5 小时（#333，17:33 从 @fixer 发来）。
+# 解析顺序：$AGENT_MESH_BIN → PATH 上的 agent-mesh → 仓内 release 构建 → 旧 life-mesh（仅兜底）。
+mesh_bin=${AGENT_MESH_BIN:-}
+if [ -z "$mesh_bin" ]; then
+  for c in "$(command -v agent-mesh 2>/dev/null || true)" "$HOME/agent-mesh/target/release/agent-mesh" "$(command -v life-mesh 2>/dev/null || true)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then mesh_bin=$c; break; fi
+  done
+fi
+if [ -z "$mesh_bin" ]; then
+  echo "mesh: 找不到任何 mesh 客户端（agent-mesh 不在 PATH、$HOME/agent-mesh/target/release/agent-mesh 也不存在、life-mesh 也没有）——跳过收件，不重试" >&2
+  exit 0
+fi
+
 alias_pref=$(python3 -c 'import json
 try:
     print(json.load(open("bin/config.json")).get("mesh_agent_alias") or "supervisor")
@@ -32,7 +48,7 @@ except Exception:
 
 agent=${LIFE_MESH_AGENT:-}
 if [ -z "$agent" ]; then
-  agent=$(life-mesh list --json 2>/dev/null | WS="$(pwd)" ALIAS="$alias_pref" python3 -c '
+  agent=$("$mesh_bin" list --json 2>/dev/null | WS="$(pwd)" ALIAS="$alias_pref" python3 -c '
 import json, os, sys
 ws = os.environ.get("WS", "")
 alias = os.environ.get("ALIAS", "supervisor")
@@ -54,8 +70,8 @@ if same:
 fi
 
 if [ -z "${agent:-}" ]; then
-  echo "mesh: 解析不到 agent id（alias=${alias_pref}，workspace=$(pwd)，LIFE_MESH_AGENT 未设）——life-mesh 不上行 workspace，所以按 pwd 匹配永远落空；按别名也没找到说明该身份没注册或已 leave。跳过收件，不重试" >&2
+  echo "mesh: 解析不到 agent id（alias=${alias_pref}，workspace=$(pwd)，LIFE_MESH_AGENT 未设）——life-mesh 不上行 workspace，所以按 pwd 匹配永远落空；按别名也没找到说明该身份没注册或已 leave（客户端=$mesh_bin）。跳过收件，不重试" >&2
   exit 0
 fi
 
-exec life-mesh inbox --agent "$agent" "$@"
+exec "$mesh_bin" inbox --agent "$agent" "$@"
