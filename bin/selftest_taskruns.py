@@ -37,9 +37,10 @@ T = {"id": "tsk_demo", "name": "演示任务", "enabled": True,
      "trigger": "every 60m", "sessionRetention": "delete"}
 
 
-def run(rid, status="completed", text="done", ver=1, err=None):
+def run(rid, status="completed", text="done", ver=1, err=None, started=1_800_000_000_000):
     return {"id": rid, "status": status, "resultSummary": text, "promptVersion": ver,
-            "errorMessage": err, "startedAt": 1_800_000_000_000, "finishedAt": 1_800_000_060_000}
+            "errorMessage": err, "startedAt": started,
+            "finishedAt": (started + 60_000) if started else None}
 
 
 def feed(mod, runs, state, now_ms, cfg=None):
@@ -216,6 +217,101 @@ def main() -> int:
     check("a different kind is not folded behind task_run_failed",
           [e["kind"] for e in ev if e["kind"] == "task_run_empty"] == ["task_run_empty"],
           f"{[e['kind'] for e in ev]}")
+
+    # 5h. A failure the *next fire* already disproved is not news — but only for a
+    # schedule tight enough for the next fire to be seconds away. Measured 2026-12-03:
+    # `mesh-deliver` (`every 5s`) logged `Connection refused (os error 61)` at 10:14:42,
+    # 11:12:22, 11:28:17 and 12:31:02 — exactly the four `life-journal-server`
+    # restarts — and the run 5 s later was `completed` every time. Four high wake-ups,
+    # one whole supervisor run each, for an outage that healed itself between fires.
+    import json as _json
+    FAST = {"id": "tsk_fast", "name": "5 秒投递", "enabled": True, "trigger": "every 5s"}
+    SLOW = dict(FAST, id="tsk_slow", trigger="every 60m")
+    DAILY = dict(FAST, id="tsk_daily", trigger="daily 08:00")
+    cfgT = {"task_review_every_runs": 6, "task_poll_seconds": 0,
+            "task_transient_failure_max_interval_seconds": 60}
+    BASE = 1_800_000_000_000
+
+    def transient_case(task, ledger, base_n=1):
+        stT = {}
+        mod.fetch_tasks = lambda _cfg: ([task], "")
+        mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(ledger[:base_n]))
+        mod.collect(cfgT, state=stT, now_ms=BASE - 60_000, force=True, fetch=True)  # baseline
+        mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(ledger))
+        ev, stT = mod.collect(cfgT, state=stT, now_ms=BASE + 60_000, force=True, fetch=True)
+        return ([e["kind"] for e in ev if e["kind"] == "task_run_failed"], stT)
+
+    led_blip = [run("h0", started=BASE),
+                run("h1", "failed", "", err="Connection refused (os error 61)", started=BASE + 5_000),
+                run("h2", "completed", "ok", started=BASE + 10_000)]
+    got, stT = transient_case(FAST, led_blip)
+    check("5s task: failure then success 5 s later -> no wake-up", got == [], f"{got}")
+    check("the suppressed failure is still counted in the state record",
+          stT["tasks"]["tsk_fast"].get("transientFailures") == 1,
+          f"{stT['tasks']['tsk_fast']}")
+    # …and it is still in the digest, which is where a review looks.
+    digT = pathlib.Path(tempfile.mkdtemp(prefix="digest-")) / "fast.md"
+    mod.future = lambda _cfg, _args, timeout=30: (
+        0, _json.dumps({"task": dict(FAST, prompt="x" * 10, promptVersion=1)}), "")
+    mod.digest("tsk_fast", cfgT, task=FAST, runs=list(reversed(led_blip)), state=stT,
+               out=str(digT), say=lambda _s: None)
+    bodyT = digT.read_text(encoding="utf-8")
+    check("a suppressed transient failure still shows up in the digest",
+          "异常" in bodyT and "Connection refused" in bodyT, bodyT[:200])
+
+    got, _ = transient_case(SLOW, [run("i0", started=BASE),
+                                   run("i1", "failed", "", err="502", started=BASE + 5_000),
+                                   run("i2", "completed", "ok", started=BASE + 10_000)])
+    check("60m task: same shape still wakes (interval above the cap)",
+          got == ["task_run_failed"], f"{got}")
+    got, _ = transient_case(dict(FAST, id="tsk_90s", trigger="every 90s"),
+                            [run("l0", started=BASE),
+                             run("l1", "failed", "", err="502", started=BASE + 5_000),
+                             run("l2", "completed", "ok", started=BASE + 10_000)])
+    check("every 90s is above the 60 s cap -> still wakes", got == ["task_run_failed"], f"{got}")
+    got, _ = transient_case(DAILY, [run("m0", started=BASE),
+                                    run("m1", "failed", "", err="502", started=BASE + 5_000),
+                                    run("m2", "completed", "ok", started=BASE + 10_000)])
+    check("a trigger with no readable interval (daily 08:00) still wakes",
+          got == ["task_run_failed"], f"{got}")
+    got, _ = transient_case(FAST, [run("n0", started=BASE),
+                                   run("n1", "failed", "", err="502", started=BASE + 5_000),
+                                   run("n2", "failed", "", err="502", started=BASE + 10_000)])
+    check("two failures in a row still wake (a streak is not a blip)",
+          got == ["task_run_failed", "task_run_failed"], f"{got}")
+    got, _ = transient_case(FAST, [run("o0", started=BASE),
+                                   run("o1", "failed", "", err="502", started=BASE + 5_000),
+                                   run("o2", "running", "", started=BASE + 10_000)])
+    check("a later run still in flight is not proof of success",
+          got == ["task_run_failed"], f"{got}")
+    got, _ = transient_case(FAST, [run("p0", started=BASE),
+                                   run("p1", "failed", "", err="502", started=None)])
+    check("a failure with no startedAt cannot be ordered -> still wakes",
+          got == ["task_run_failed"], f"{got}")
+    got, _ = transient_case(FAST, [run("q0", started=BASE),
+                                   run("q1", "completed", "ok", started=BASE + 5_000),
+                                   run("q2", "failed", "", err="502", started=BASE + 10_000)])
+    check("an earlier completed run is not mistaken for a later one",
+          got == ["task_run_failed"], f"{got}")
+    # 0 = off: the same blip reports again.
+    cfgOff = dict(cfgT, task_transient_failure_max_interval_seconds=0)
+    stOff = {}
+    ledOff = [run("r10", started=BASE)]
+    mod.fetch_tasks = lambda _cfg: ([FAST], "")
+    mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(ledOff))
+    mod.collect(cfgOff, state=stOff, now_ms=BASE - 60_000, force=True, fetch=True)
+    ledOff += [run("r11", "failed", "", err="502", started=BASE + 5_000),
+               run("r12", "completed", "ok", started=BASE + 10_000)]
+    ev, stOff = mod.collect(cfgOff, state=stOff, now_ms=BASE + 60_000, force=True, fetch=True)
+    check("0 disables the rule (the blip reports again)",
+          [e["kind"] for e in ev if e["kind"] == "task_run_failed"] == ["task_run_failed"],
+          f"{[e['kind'] for e in ev]}")
+    # the interval reader itself: only `every <N><unit>` is readable
+    check("trigger `every 5s` reads as 5 s", mod.trigger_interval_seconds("every 5s") == 5)
+    check("trigger `every 30m` reads as 1800 s", mod.trigger_interval_seconds("every 30m") == 1800)
+    check("trigger `daily 08:00` is not readable",
+          mod.trigger_interval_seconds("daily 08:00") is None)
+    check("a missing trigger is not readable", mod.trigger_interval_seconds(None) is None)
 
     # 6. the review is asked for by itself after `every` runs, exactly once
     st2 = {}

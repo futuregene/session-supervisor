@@ -56,6 +56,7 @@
   "task_review_min_hours": 12,
   "task_run_seen_cap": 40,
   "task_anomaly_cooldown_minutes": 30,
+  "task_transient_failure_max_interval_seconds": 60,
   "balance_probe_enabled": true,
   "balance_probe_minutes": 10,
   "service_probe_enabled": true,

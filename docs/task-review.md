@@ -17,7 +17,7 @@
 
 | kind | 优先级 | 含义 | 处置 |
 |---|---|---|---|
-| `task_run_failed` | high | 新一轮运行非成功结束 | 读错误；能靠改提示词/参数避免就改，属平台侧（网关 5xx、磁盘）则只记录 |
+| `task_run_failed` | high | 新一轮运行非成功结束 | 读错误；能靠改提示词/参数避免就改，属平台侧（网关 5xx、磁盘）则只记录。**例外**：短间隔任务（`every` 秒数 ≤ `task_transient_failure_max_interval_seconds`）的失败若后面那条 run 已 `completed`，就不产事件（仍进 `digest` 与复盘计数）——下一条 fire 已证伪，不是消息 |
 | `task_run_starved` | medium | 触发时上一轮还在跑，这一轮被排队后又丢掉（台账写作 `failed` + `[RUN_QUEUED]`） | **不是失败**：一次是噪声，连续 `task_starved_after`（默认 3）次说明 `--every` 比一轮的实际耗时还短 → 把间隔调大 |
 | `task_run_empty` | medium | 状态 `completed` 但输出为空 | 静默空跑，最值得查：通常是指令让它"无需动作就不输出" |
 | `task_review` | medium | 距上次复盘已积累 N 轮（默认 6，且距上次复盘已过 `task_review_min_hours`；或连续两次失败） | 见 §4，做完 `taskruns.py reviewed <id>` |
@@ -126,6 +126,7 @@ state 重写一份（`digest(..., task=, runs=, state=)`，不必再联网），
 | `task_review_max_hours` | 24 | 兜底：有未复盘轮次时，最久多久必须复盘一次 |
 | `task_run_seen_cap` | 40 | 每个任务记住多少个已见 run id（去重窗口） |
 | `task_anomaly_cooldown_minutes` | 0（代码默认）/ 本部署 30 | 同一任务、同一类异常（`task_run_failed` / `task_run_empty`）**合并上报的冷却窗口**。第一次立即报；窗口内的重复只累加计数，不计事件、不唤醒；窗口过后的那条会写明“此前同类的 N 次已合并”。为什么需要：一个 5 秒触发的命令任务，在依赖服务宕机两分钟里会产出十几条 `task_run_failed`，每条 high 各唤醒一次总管（本部署的实测经过记在 `journal/`）。0 = 关闭合并（自测用这个默认） |
+| `task_transient_failure_max_interval_seconds` | 60 | **瞬时失败**：只有触发间隔 ≤ 这个值的任务才适用。同一个任务的某个失败 run 之后还有更晚的 run（按 `startedAt` 判）且它 `completed`，则这个失败**不产事件、不唤醒**——仍是一轮运行、仍算失败（计入复盘与 `digest` 的运行表与「异常」段），只是不再逐次敲醒总管。为什么需要：一个 5 秒触发的命令任务（本部署的 `mesh-deliver`）在依赖服务每次重启时记一条 `Connection refused`，而 5 秒后那条就是 `completed`，于是一天几次重启 = 几次 high 唤醒、每次一整个 run（实测经过记在 `journal/`）。**保守边界**：连续失败（后面那条也失败）、后续 run 仍在跑、`startedAt` 缺失、触发间隔读不出来（`daily 08:00` / `once …` / cron）一律照旧上报；0 = 关闭 |
 
 ## 6. 拿不到的东西（别假装有）
 

@@ -16,7 +16,9 @@ run's answer), so reflection is possible — it just has to be *triggered*. This
 module turns that ledger into events, which the existing wake path already knows
 how to act on:
 
-  task_run_failed   high    a new run ended in a non-success state
+  task_run_failed   high    a new run ended in a non-success state — except a
+                            *transient* one: a short-interval task whose next run
+                            already completed (see `followed_by_success`)
   task_run_starved  medium  the trigger fired while the previous run of the same task
                             was still going, so the run was queued and then dropped —
                             one overlap is noise, a streak means the interval is shorter
@@ -199,6 +201,68 @@ def anomalies(run):
     return out
 
 
+# `every <N><unit>` is the only trigger form whose interval can be read off the
+# string. Anything else (`daily 08:00`, `weekly mon 09:00`, `once …`, cron, a missing
+# trigger) yields None, and None means "not a short schedule" — the conservative
+# side, because guessing an interval wrong here swallows a real failure.
+_EVERY_RE = re.compile(
+    r"^\s*every\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days)\b", re.I)
+_UNIT_SECONDS = {
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    "d": 86400, "day": 86400, "days": 86400,
+}
+
+
+def trigger_interval_seconds(trigger):
+    """Seconds between two fires of an `every <N><unit>` trigger; None if unknown.
+
+    `every 5s` -> 5, `every 30m` -> 1800, `daily 08:00` -> None. A compound form
+    (`every 1h30m`) matches neither branch and also returns None: half an interval
+    read is worse than no interval, since the caller uses it to decide whether a
+    failure is allowed to go unreported.
+    """
+    m = _EVERY_RE.match(str(trigger or ""))
+    if not m:
+        return None
+    n = int(m.group(1))
+    unit = _UNIT_SECONDS.get(m.group(2).lower())
+    if not n or unit is None:
+        return None
+    return n * unit
+
+
+def followed_by_success(run, runs):
+    """True when a *later* run of the same task completed: the failure was a blip.
+
+    Measured 2026-12-03: `mesh-deliver` (`every 5s`, `life-mesh deliver`) recorded a
+    `Connection refused (os error 61)` at 10:14:42, 11:12:22, 11:28:17 and 12:31:02 —
+    exactly the four times `life-journal-server` restarted — and the run 5 s later was
+    `completed` every time. Four high-priority wake-ups, one whole run each, for a
+    service restart that healed itself between two fires.
+
+    Ordering is by `startedAt`, never by list position: the poll returns runs
+    newest-first but an in-flight row sits in that same list, and a run without a
+    timestamp cannot be placed at all. Both unknowns answer False (= report it),
+    because the cost of reporting a blip is one wake-up and the cost of hiding an
+    outage is that nobody looks.
+    """
+    started = run.get("startedAt")
+    if not started:
+        return False
+    for other in runs or []:
+        if other.get("id") == run.get("id"):
+            continue
+        o_started = other.get("startedAt")
+        if not o_started or int(o_started) <= int(started):
+            continue
+        if (other.get("status") or "").lower() == "completed":
+            return True
+    return False
+
+
 def event_id(kind, key):
     # Deterministic, so a re-poll cannot produce a second event for the same fact
     # even if the state file were lost: the inbox dedups on id as well.
@@ -272,6 +336,11 @@ def collect(cfg=None, state=None, now_ms=None, force=False, fetch=True):
             }
         rec["name"] = t.get("name")
         rec["trigger"] = t.get("trigger")
+        # A failure that the next fire already disproved is noise only when the next
+        # fire is seconds away. 0 = off; a trigger whose interval cannot be read
+        # (`daily 08:00`, `once …`) counts as "not a short schedule" and is reported.
+        transient_max = float(cfg.get("task_transient_failure_max_interval_seconds", 60) or 0)
+        interval_s = trigger_interval_seconds(t.get("trigger"))
         runs = fetch_runs(cfg, tid, limit=max(every * 3, 20))
         seen = set(rec.get("seenRunIds") or [])
         # Only settled runs are facts. An in-flight one is neither counted nor
@@ -325,6 +394,18 @@ def collect(cfg=None, state=None, now_ms=None, force=False, fetch=True):
                     "detectedAtMs": now_ms,
                 })
             for kind, prio, summary, detail in anomalies(r):
+                # A transient failure is still a run and still a failure — it keeps
+                # counting toward the review, and `digest` still prints it under
+                # 「异常」 from the ledger. What it must not do is wake the session:
+                # the run 5 s later already proved the failure was a blip. The turn
+                # is counted in the state record, so "the ledger says it failed but
+                # nobody was told" is answerable after the fact.
+                if (kind == "task_run_failed" and transient_max > 0
+                        and interval_s is not None and interval_s <= transient_max
+                        and followed_by_success(r, runs)):
+                    rec["transientFailures"] = int(rec.get("transientFailures") or 0) + 1
+                    rec["transientLastRunId"] = r.get("id")
+                    continue
                 # One wake per *fact*, not per run. A task on a 5-second interval
                 # (`mesh-deliver`) turns a two-minute server outage into a dozen
                 # high-priority events, and each one wakes this session for a whole
