@@ -52,8 +52,10 @@
 ## 3. 每次唤醒的动作顺序（本文件每轮自动注入，是最省的那份）
 
 `python3 bin/lock.py acquire`（另一个回合在跑就立刻退出）→ 读 `bin/inbox.py list --brief --limit 20`
-看待处理事件（唤醒卡里已渲染；要全文才 `list --json`）→ **`life-mesh inbox --session <本会话 id>`
-收一次跨设备消息**（卡片与扫描器都看不到它；未注册或服务端取不到就跳过，别为此重试）→ 逐条处置 →
+看待处理事件（唤醒卡里已渲染；要全文才 `list --json`）→ **`bin/mesh_inbox.sh`
+收一次跨设备消息**（按本工作区的注册记录解析 agent id，再 `life-mesh inbox --agent <id>`；
+**不是 `--session`**——那个旗标不存在，只会报 `unknown flag` 然后整步被跳过。
+未注册或服务端取不到就跳过，别为此重试）→ 逐条处置 →
 `bin/inbox.py ack <id>` → `python3 bin/lock.py release` → 按 `git status` 决定是否 commit。
 一次唤醒最多 5 个会话、25 次工具调用。
 
