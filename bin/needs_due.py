@@ -68,8 +68,13 @@ def due_of(text):
         return None
     day = datetime.datetime.strptime(m.group(1), "%Y-%m-%d")
     if m.group(2):
-        hh, mm = m.group(2).split(":")
-        return day.replace(hour=int(hh), minute=int(mm))
+        hh, mm = (int(x) for x in m.group(2).split(":"))
+        # `24:00` is how several entries spell "end of that day"; datetime
+        # rejects hour=24, and one hand-written time must not take the whole
+        # checker down (a crash reads exactly like "nothing is due").
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return day + datetime.timedelta(days=1)
+        return day.replace(hour=hh, minute=mm)
     return day + datetime.timedelta(days=1)
 
 
@@ -181,6 +186,8 @@ def selftest(tmpdir):
          "- **新的默认（沉默到期 2026-12-01 00:30）**：再派一轮。\n", 1),
         ("划掉的默认不算",
          "### 1. 作废\n\n- ~~**默认（沉默到期 2026-01-01 08:30）：A**~~ **作废**。\n", 0),
+        ("`24:00`（写当天结束）不许把整个检查器打挂 —— 修之前这里 ValueError",
+         "### 1. 当天结束\n\n- **我的默认（沉默到期 2026-11-30 24:00）**：不动。\n", 1),
     ]
     bad = 0
     for i, (name, text, want) in enumerate(cases):
