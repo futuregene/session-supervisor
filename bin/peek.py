@@ -21,6 +21,7 @@ the default and the expensive one an explicit, deliberate step:
 Progressive path: peek -> --more -> --grep <specific thing> -> --full (rare).
 Never start with --full.
 """
+import json
 import os
 import re
 import subprocess
@@ -33,11 +34,44 @@ from toolpath import future_exe, tool_path, utf8_stdout  # noqa: E402
 FUTURE = future_exe()
 
 
+NOT_FOUND = "session not found"
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
 def run(args, timeout=120):
     env = dict(os.environ)
     env["PATH"] = tool_path()
     p = subprocess.run([FUTURE] + args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env)
+    # `session transcript` prints "session not found" and still exits 0, so a bad id
+    # used to read as "of 0 total" — indistinguishable from an empty session.
+    # 2026-12-04: `peek fe07090f` reported 0 records for a session with 170+; the CLI
+    # needs the FULL uuid, while `session status` accepts a prefix. Never fail silently.
+    if NOT_FOUND in p.stdout:
+        sys.exit(f"peek: {NOT_FOUND} for {args[args.index('--session') + 1]!r} "
+                 "(the CLI needs a full uuid; a stale id also lands here)")
     return p.stdout
+
+
+def resolve_sid(sid):
+    """Accept a uuid prefix the way `session status` does, instead of asking the
+    caller to remember which subcommand resolves prefixes."""
+    if UUID_RE.fullmatch(sid):
+        return sid
+    out = run(["session", "list", "--json"], timeout=180)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        sys.exit(f"peek: cannot resolve {sid!r} — `session list --json` was not JSON")
+    rows = data if isinstance(data, list) else next(
+        (v for v in data.values() if isinstance(v, list)), [])
+    hits = sorted({str(r.get("sessionId") or r.get("session_id") or r.get("id"))
+                   for r in rows if isinstance(r, dict)
+                   and str(r.get("sessionId") or r.get("session_id") or r.get("id") or "").startswith(sid)})
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        sys.exit(f"peek: no session matches {sid!r}")
+    sys.exit(f"peek: {sid!r} is ambiguous: " + ", ".join(hits))
 
 
 def total_entries(sid):
@@ -55,7 +89,7 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0 if argv else 2
-    sid = argv[0]
+    sid = resolve_sid(argv[0])
     rest = argv[1:]
     g = None
     if "--grep" in rest:
