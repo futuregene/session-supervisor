@@ -53,15 +53,20 @@
 
 `python3 bin/lock.py acquire`（另一个回合在跑就立刻退出）→ 读 `bin/inbox.py list --brief --limit 20`
 看待处理事件（唤醒卡里已渲染；要全文才 `list --json`）→ **`bin/mesh_inbox.sh`
-收一次跨设备消息**（按本工作区的注册记录解析 agent id，再 `life-mesh inbox --agent <id>`；
+收一次跨设备消息**（它把身份解析成 agent id 再 `life-mesh inbox --agent <id>`；
 **不是 `--session`**——那个旗标不存在，只会报 `unknown flag` 然后整步被跳过。
-未注册或服务端取不到就跳过，别为此重试）→ 逐条处置 →
+解析顺序：`$LIFE_MESH_AGENT` → 别名（`config.json:mesh_agent_alias`，缺省 `supervisor`）→
+`workspace` 字段（线上**没有**这个字段：`life-mesh register` 明说工作区路径不上行）→ 同设备最近上线者。解析不到就打印原因并跳过、不重试）→ 逐条处置 →
 `bin/inbox.py ack <id>` → `python3 bin/lock.py release` → 按 `git status` 决定是否 commit。
 一次唤醒最多 5 个会话、25 次工具调用。
 
 > **为什么要这一步**：`life-mesh` 的消息只落在服务端信箱里，`bin/scan.py` 不会把它变成事件、
 > 唤醒卡也不会渲染它 ⇒ 没有这一步，别的设备/会话发来的执行指令会**永远躺着无人读**，而发送方以为送到了。
 > **注册了却不收，等于没注册**（别名在注册表里只是"能被找到"，收件要主动拉）。
+> **收件人绑的是会话，不是工作区**：`life-mesh deliver`（`mesh-deliver` 定时任务）按
+> `agent → 会话` 绑定，用 `future run --session <那个会话>` 把消息送进去并标已读 ⇒
+> **轮换 `state/monitor_session.txt` 不会改收件人**，旧会话只要还被绑着就会继续被唤醒干活。
+> 谁绑着、怎么移交见 `.future/memory/mesh-identity.md`。
 
 > **先读这次唤醒迟到了多久。** `logs/scan.log` 里的 `resync scan (gap Ns > 300s)` 与
 > `[blind] recovered after N failing scans (起 → 止)` 是**上一段空窗的欠账提示**，不是日志噪声：
