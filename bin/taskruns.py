@@ -151,6 +151,35 @@ def fetch_runs(cfg, task_id, limit=20):
     return rows  # newest first
 
 
+def is_command_task(cfg, task):
+    """Does this task run a shell command, or a prompt?
+
+    `future task list --json` carries neither `action` nor `command` (measured
+    2026-12-04: the row's keys are id/name/enabled/trigger/nextDueAt/queued/…), so
+    branching on the list row is *always* False. PR #554 did exactly that, so its
+    `low` priority never took effect: mesh-deliver's review kept arriving at
+    `medium` and woke the session for 724 identical green rounds. Ask `task show`,
+    which does report them.
+
+    Only called when a review is already due (at most once per review window), and
+    a failed lookup answers "not a command task" — i.e. it keeps the waking
+    priority, which is the harmless direction to be wrong in.
+    """
+    if task.get("action") or task.get("command"):
+        return (task.get("action") or "command") == "command"
+    rc, out, _ = future(cfg, ["task", "show", task.get("id") or "", "--json"])
+    if rc != 0:
+        return False
+    try:
+        t = json.loads(out)
+        t = t.get("task", t) if isinstance(t, dict) else t
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(t, dict):
+        return False
+    return (t.get("action") or "command") == "command"
+
+
 def watched(cfg, tasks):
     """Which tasks to watch: never the disabled ones, then the allow-list if any.
 
@@ -479,19 +508,27 @@ def collect(cfg=None, state=None, now_ms=None, force=False, fetch=True):
                 print(f"taskruns: digest for {tid} failed: {e}", file=sys.stderr)
             # A *command* task has no prompt to rewrite: its whole review is "does
             # the command still exit 0", and its digest is the same line repeated.
-            # `mesh-deliver` runs every 5 s, so a medium review there is due every
-            # 12 h with ~2 800 identical green rounds — one wake per half day to read
+            # `mesh-deliver` runs every minute, so a medium review there is due every
+            # 12 h with ~720 identical green rounds — one wake per half day to read
             # nothing. Keep the review (a stalled deliverer must still surface) but
             # let it ride the heartbeat at `low`; a window that contains a failed run
             # keeps medium, because then there is something to act on.
-            cmd_only = (t.get("action") or "") == "command" or bool(t.get("command"))
+            #
+            # `action`/`command` are absent from the `task list` row, so ask the task
+            # itself; see `is_command_task`.
+            cmd_only = is_command_task(cfg, t)
             review_prio = "low" if (cmd_only and fails == 0) else "medium"
+            # `fails` only counts the runs the ledger fetch returned (≤30), while
+            # `runs_since` can be hundreds — saying "其中 N 次失败" then reads like a
+            # total when it is a window (2026-12-04: 724 unreviewed, 30 fetched).
+            window = len(runs[:runs_since])
+            fail_note = (f"（{'其中' if window >= runs_since else f'最近 {window} 次里'} "
+                         f"{fails} 次失败）" if fails else "")
             events.append({
                 "id": task_review_event_id(tid, runs_since, now_ms),
                 "kind": "task_review", "priority": review_prio,
                 "sessionId": "", "sessionName": (t.get("name") or "")[:80],
-                "summary": f"定时任务『{(t.get('name') or '')[:24]}』{why_review}"
-                           + (f"（其中 {fails} 次失败）" if fails else ""),
+                "summary": f"定时任务『{(t.get('name') or '')[:24]}』{why_review}" + fail_note,
                 # `task_id` is the documented key; `taskId` stays as an alias because
                 # `list`/older readers spell it that way.
                 "detail": {"task_id": tid, "taskId": tid, "taskName": t.get("name"),

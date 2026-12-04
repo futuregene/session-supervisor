@@ -392,6 +392,56 @@ def main() -> int:
     check("floor does not silence a failure streak",
           "task_review" in [e["kind"] for e in ev], f"{[e['kind'] for e in ev]}")
 
+    # 8d. a command task's review must ride the heartbeat (low) instead of waking the
+    # session. PR #554 branched on the list row's `action`/`command`, but
+    # `future task list --json` carries neither (measured 2026-12-04: keys are
+    # id/name/enabled/trigger/nextDueAt/queued/…), so that branch was always False:
+    # mesh-deliver's review kept arriving at `medium` and woke a whole run to read 724
+    # identical green rounds. The priority must come from `task show`, and an
+    # unreadable answer must fall back to medium rather than silence a stalled task.
+    CMD = {"id": "tsk_cmd", "name": "投递", "enabled": True, "trigger": "every 60s"}
+    cfg8 = {"task_review_every_runs": 2, "task_poll_seconds": 0}
+    _fetch_tasks_before = mod.fetch_tasks   # section 9 resolves a real task by name
+
+    def review_priority(task, show, ledger_extra=()):
+        mod.fetch_tasks = lambda _cfg: ([task], "")
+        led = [run("g1")]
+        mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(led))
+        mod.future = show
+        st = {}
+        mod.collect(cfg8, state=st, now_ms=90_000, force=True, fetch=True)  # baseline
+        led += list(ledger_extra) or [run("g2"), run("g3")]
+        ev, _ = mod.collect(cfg8, state=st, now_ms=91_000, force=True, fetch=True)
+        return [(e["priority"], e["summary"]) for e in ev if e["kind"] == "task_review"]
+
+    def says(payload, rc=0):
+        return lambda _cfg, _args, timeout=30: (
+            rc, _json.dumps(payload) if rc == 0 else "", "" if rc == 0 else "boom")
+
+    got8 = review_priority(CMD, says({"action": "command", "command": "true"}))
+    check("a green command task's review is low priority",
+          [p for p, _ in got8] == ["low"], f"{got8}")
+    got8b = review_priority(CMD, says({"task": {"action": "command", "command": "true"}}))
+    check("`task show` wrapped in {task: ...} is read too",
+          [p for p, _ in got8b] == ["low"], f"{got8b}")
+    got8c = review_priority(dict(CMD, id="tsk_prompt"), says({"action": "prompt", "prompt": "x"}))
+    check("a prompt task's review stays medium",
+          [p for p, _ in got8c] == ["medium"], f"{got8c}")
+    got8d = review_priority(CMD, says({}, rc=1))
+    check("an unreadable task show keeps medium (never silences a stalled task)",
+          [p for p, _ in got8d] == ["medium"], f"{got8d}")
+    # …and the fail count must say which window it counted: 724 unreviewed runs are
+    # summarised from at most 30 fetched ones.
+    got8e = review_priority(CMD, says({"action": "command"}))
+    check("a green command review carries no failure note",
+          got8e and "失败" not in got8e[0][1], f"{got8e}")
+    # A window with a failed run keeps medium — then the review has an action in it.
+    got8f = review_priority(CMD, says({"action": "command"}),
+                            [run("g2"), run("g3", "failed", err="502")])
+    check("a command review covering a failure stays medium",
+          [p for p, _ in got8f] == ["medium"], f"{got8f}")
+    mod.fetch_tasks = _fetch_tasks_before  # don't leak the stub into section 9
+
     # 9. digest: one file to read instead of N runs, with the repetition analysis
     import json as _json
     mod.future = lambda _cfg, _args, timeout=30: (
@@ -628,27 +678,6 @@ def main() -> int:
     got9, amb9c = mod.resolve_task(twins, "tsk_aaaa")
     check("a normalized prefix that matches two tasks is ambiguous",
           got9 is None and len(amb9c) == 2, f"{got9} {amb9c}")
-
-    # 14. A command task (no prompt, just a shell line) reviews at `low`, so a
-    # 5-second deliverer does not wake this session every 12 h to read "exit 0" x2800.
-    # A window with a failed run keeps medium — then the review has an action in it.
-    C = dict(T, action="command", command="true", prompt="")
-    for label, ledger, want in (
-            ("all green", [run("c1"), run("c2"), run("c3")], "low"),
-            ("one failed", [run("c1"), run("c2"), run("c3", "failed", err="502")], "medium"),
-    ):
-        st14 = {}
-        mod.fetch_tasks = lambda _cfg: ([C], "")
-        mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed([run("c0")]))
-        mod.collect({"task_review_every_runs": 3, "task_poll_seconds": 0}, state=st14,
-                    now_ms=1_000, force=True, fetch=True)  # baseline
-        mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed([run("c0")] + ledger))
-        ev14, st14 = mod.collect({"task_review_every_runs": 3, "task_poll_seconds": 0},
-                                 state=st14, now_ms=2_000, force=True, fetch=True)
-        rev14 = [e for e in ev14 if e["kind"] == "task_review"]
-        check(f"command task review ({label}) is {want}",
-              [e["priority"] for e in rev14] == [want],
-              f"{[(e['kind'], e['priority']) for e in ev14]}")
 
     print(f"\n{'ALL OK' if not FAILS else str(len(FAILS)) + ' FAILED'}")
     return 0 if not FAILS else 1
