@@ -235,10 +235,28 @@ def mesh_alias():
     return cfg.get("mesh_agent_alias") or "supervisor"
 
 
-def mesh_handover(old_id, new_id):
-    """Point the supervisor's life-mesh alias at `new_id`; best-effort.
+def mesh_bin():
+    """The mesh CLI this machine has, or "" when none is installed.
 
-    `life-mesh deliver` (the `mesh-deliver` task) wakes whichever session the
+    Renamed 2026-12-03: mesh was split out of life-journal into its own client
+    (`agent-mesh`), and `life-mesh` stopped existing on this host. The handover
+    kept calling `life-mesh`, so every roll after that returned rc=127 and the
+    alias never moved — the retired session kept being woken for the
+    supervisor's messages. Resolution order mirrors `bin/mesh_inbox.sh`.
+    """
+    cands = [os.environ.get("AGENT_MESH_BIN", ""), "agent-mesh",
+             os.path.expanduser("~/agent-mesh/target/release/agent-mesh"),
+             "life-mesh"]
+    for cand in cands:
+        if cand and shutil.which(cand, path=tool_path()):
+            return cand
+    return ""
+
+
+def mesh_handover(old_id, new_id):
+    """Point the supervisor's mesh alias at `new_id`; best-effort.
+
+    `agent-mesh deliver` (the `mesh-deliver` task) wakes whichever session the
     agent id names: agent id -> `future run --session <id>`. Here the agent id
     *is* the session id, so a roll that only moves `state/monitor_session.txt`
     leaves cross-device messages going to the retired session — which keeps
@@ -256,10 +274,15 @@ def mesh_handover(old_id, new_id):
     if cfg.get("mesh_handover", True) is False:
         return ""
     alias = mesh_alias()
-    rc, out, err = run_cmd(["life-mesh", "list", "--json"])
+    exe = mesh_bin()
+    if not exe:
+        return (f"mesh: 找不到 mesh 客户端（$AGENT_MESH_BIN / PATH / "
+                f"~/agent-mesh/target/release 都没有），@{alias} 未移交——"
+                f"装好后手工 `agent-mesh register --agent {new_id} --alias {alias}`")
+    rc, out, err = run_cmd([exe, "list", "--json"])
     if rc != 0:
         return (f"mesh: 读注册表失败 rc={rc}（{err.strip()[:80]}），"
-                f"@{alias} 未移交——手工 `life-mesh list --json` 核一次")
+                f"@{alias} 未移交——手工 `{exe} list --json` 核一次")
     try:
         items = json.loads(out)
     except ValueError:
@@ -273,17 +296,17 @@ def mesh_handover(old_id, new_id):
         # Somebody bound the alias to a session this roll is not replacing.
         # Moving it would cut that session's messages off, so only report.
         return (f"mesh: @{alias} 由 `{owner[:8]}` 持有（不是被轮换的会话），未动——"
-                f"要移交就 `life-mesh leave --agent {owner}` 后 register")
+                f"要移交就 `agent-mesh leave --agent {owner}` 后 register")
     if owner:
-        rc, _out, err = run_cmd(["life-mesh", "leave", "--agent", owner])
+        rc, _out, err = run_cmd([exe, "leave", "--agent", owner])
         if rc != 0:
             return (f"mesh: @{alias} 仍由 `{owner[:8]}` 持有——leave 失败 rc={rc}"
-                    f"（{err.strip()[:80]}），手工 `life-mesh leave --agent {owner}`")
-    rc, _out, err = run_cmd(["life-mesh", "register", "--agent", new_id,
+                    f"（{err.strip()[:80]}），手工 `{exe} leave --agent {owner}`")
+    rc, _out, err = run_cmd([exe, "register", "--agent", new_id,
                              "--alias", alias], timeout=30)
     if rc != 0:
         return (f"mesh: 注册新会话失败 rc={rc}（{err.strip()[:80]}）——@{alias} 现在空着，"
-                f"收件会丢；手工 `life-mesh register --agent {new_id} --alias {alias}`")
+                f"收件会丢；手工 `agent-mesh register --agent {new_id} --alias {alias}`")
     return f"mesh: @{alias} 已移交 `{old_id[:8]}` → `{new_id[:8]}`"
 
 

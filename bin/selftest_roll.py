@@ -514,17 +514,20 @@ mesh_calls = []
 
 def _fake_run(argv, timeout=20):
     mesh_calls.append(list(argv))
-    if argv[:3] == ["life-mesh", "list", "--json"]:
+    if argv[:3] == ["agent-mesh", "list", "--json"]:
         return 0, "[]", ""
     return 0, "", ""
 
 
 _saved_run_cmd = mr.run_cmd
+_saved_mesh_bin = mr.mesh_bin
 mr.run_cmd = _fake_run
+mr.mesh_bin = lambda: "agent-mesh"
 try:
     _rc, out = wake()
 finally:
     mr.run_cmd = _saved_run_cmd
+    mr.mesh_bin = _saved_mesh_bin
 check("it rolls immediately", stub.created(), True)
 check("and the roll hands the mesh alias to the session it just created",
       any(c[1:2] == ["register"] and "NEW-SESSION" in c for c in mesh_calls), True)
@@ -551,17 +554,17 @@ import json as _j  # noqa: E402
 
 
 def mesh_rig(owner, leave_rc=0, register_rc=0, cfg=None):
-    """Stub `run_cmd` so the handover never touches life-mesh, and count calls."""
+    """Stub `run_cmd` so the handover never touches the real mesh, and count calls."""
     calls = []
 
     def fake_run(argv, timeout=20):
         calls.append(list(argv))
-        if argv[:3] == ["life-mesh", "list", "--json"]:
+        if argv[:3] == ["agent-mesh", "list", "--json"]:
             agents = [] if owner is None else [
                 {"alias": (cfg or {}).get("mesh_agent_alias", "supervisor"),
                  "agent_id": owner, "left": False}]
             return 0, _j.dumps(agents), ""
-        if argv[:2] == ["life-mesh", "leave"]:
+        if argv[:2] == ["agent-mesh", "leave"]:
             return leave_rc, "", "" if leave_rc == 0 else "leave boom"
         if argv[1:2] == ["register"]:
             return register_rc, "", "" if register_rc == 0 else "alias taken"
@@ -570,10 +573,11 @@ def mesh_rig(owner, leave_rc=0, register_rc=0, cfg=None):
     tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     _j.dump(cfg or {}, tmp)
     tmp.close()
-    saved_run, saved_cfg = mr.run_cmd, mr.CFG_PATH
-    mr.run_cmd, mr.CFG_PATH = fake_run, tmp.name
+    saved_run, saved_cfg, saved_bin = mr.run_cmd, mr.CFG_PATH, mr.mesh_bin
+    mr.run_cmd, mr.CFG_PATH, mr.mesh_bin = fake_run, tmp.name, (lambda: "agent-mesh")
     return calls, (lambda: (setattr(mr, "run_cmd", saved_run),
                             setattr(mr, "CFG_PATH", saved_cfg),
+                            setattr(mr, "mesh_bin", saved_bin),
                             os.unlink(tmp.name)))
 
 
@@ -595,7 +599,7 @@ calls, done = mesh_rig(owner="OLD", leave_rc=1)
 note = mr.mesh_handover("OLD", "NEW")
 check("a failed leave stops the handover instead of half-moving it",
       [c[1] for c in calls], ["list", "leave"])
-check("and the note names the manual command", "life-mesh leave --agent OLD" in note, True)
+check("and the note names the manual command", "agent-mesh leave --agent OLD" in note, True)
 done()
 
 calls, done = mesh_rig(owner="SOMEONE-ELSE")
@@ -618,7 +622,16 @@ done()
 calls, done = mesh_rig(owner=None)
 mr.mesh_handover("OLD", "NEW")
 check("an empty registry still registers the new session",
-      calls[-1][:2], ["life-mesh", "register"])
+      calls[-1][:2], ["agent-mesh", "register"])
+done()
+
+print("missing client: no binary, no side effects, and the note says how to fix it")
+calls, done = mesh_rig(owner="OLD")
+mr.mesh_bin = lambda: ""
+note = mr.mesh_handover("OLD", "NEW")
+check("nothing is run when no mesh CLI exists", calls, [])
+check("and the note names the command that fixes it",
+      "agent-mesh register --agent NEW --alias supervisor" in note, True)
 done()
 
 if FAILED:
