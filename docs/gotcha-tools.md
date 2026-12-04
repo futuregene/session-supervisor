@@ -597,7 +597,7 @@ was recorded」。
 `curl` 返回 `000`，加 `-v` 只得到 `Received HTTP/0.9 when not allowed`；裸 socket 反而 `connect()`
 成功，`sendall` 一条合法 `GET` 之后只收回 **7 字节二进制垃圾**。`--noproxy '*'` 与
 `env | grep -i proxy` 都为空，所以**不是代理变量**。而同一 shell 里访问外网正常
-（`curl https://api.github.com/zen` → 200）。实测于 2026-12-04 对 life-journal（9527）。
+（`curl https://api.github.com/zen` → 200）。实测对 life-journal 的 9527 端口。
 
 **为什么会误判**：`000` 读起来像"连不上 / 服务没起"，于是会去重启一个健康的生产服务——那才是真事故。
 
