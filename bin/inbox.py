@@ -205,7 +205,12 @@ def cmd_ack(rest, pending_path=PENDING, handled_path=HANDLED, all_rows=False,
     """
     out = out if out is not None else sys.stdout
     err = err if err is not None else sys.stderr
-    ids = set() if all_rows else set(a for a in rest if not a.startswith("-"))
+    # Split each argument on whitespace: zsh does NOT word-split an unquoted
+    # parameter expansion, so `ack $ids` hands all of them over as ONE argument
+    # ("ev_a ev_b …"). That used to match nothing and print `acked 0, N still
+    # pending` — a silent no-op that reads like "the events I handled are gone".
+    ids = set() if all_rows else set(
+        part for a in rest if not a.startswith("-") for part in a.split())
     moved, kept = ack(ids, pending_path=pending_path, handled_path=handled_path,
                       all_rows=all_rows)
     print(f"acked {len(moved)}, {len(kept)} still pending", file=out)

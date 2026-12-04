@@ -149,6 +149,23 @@ check("and retires it",
       [json.loads(ln)["id"] for ln in open(p, encoding="utf-8") if ln.strip()], [])
 shutil.rmtree(d, ignore_errors=True)
 
+print("one argument carrying several ids retires them all (zsh does not word-split)")
+d = tempfile.mkdtemp(prefix="selftest-inbox-ack-many-")
+p = os.path.join(d, "pending.jsonl")
+h = os.path.join(d, "handled.jsonl")
+with open(p, "w", encoding="utf-8") as fh:
+    for sid in ("c1", "c2", "c3"):
+        fh.write(json.dumps(ev(sid, "awaiting_user", "s1", 1000)) + "\n")
+out, err = io.StringIO(), io.StringIO()
+rc = inbox.cmd_ack(["c1 c2"], pending_path=p, handled_path=h, out=out, err=err)
+check("a space-joined argument is split, not passed through", rc, 0)
+check("both named events are retired",
+      [json.loads(ln)["id"] for ln in open(p, encoding="utf-8") if ln.strip()], ["c3"])
+check("and both are recorded in handled.jsonl",
+      [json.loads(ln)["id"] for ln in open(h, encoding="utf-8") if ln.strip()], ["c1", "c2"])
+check("it does not claim a success it did not have", "acked 2" in out.getvalue(), True)
+shutil.rmtree(d, ignore_errors=True)
+
 print()
 if FAILED:
     print(f"FAILED ({len(FAILED)}):")
