@@ -590,3 +590,22 @@ was recorded」。
 - 判据：看到 `of 0 total` 先跑 `future session status <id>`；status 有而 transcript 空 ⇒ 是 id 形态问题，不是会话没了。
 - 已加固（`bin/peek.py`）：非 uuid 先用 `session list --json` 前缀解析（0 条 / 多条都非零退出）；
   任何 transcript 输出含 `session not found` 就直接 `exit 1`，不再把它读成 `0`。
+
+## A24. 本机 shell 里 `curl http://127.0.0.1:<port>` 一律失败，**这不代表服务挂了**——核本地服务走进程/库/日志
+
+**症状**：对一个明明在 `LISTEN` 的服务（`lsof -nP -iTCP -sTCP:LISTEN` 有它、`ps` 有它）发请求，
+`curl` 返回 `000`，加 `-v` 只得到 `Received HTTP/0.9 when not allowed`；裸 socket 反而 `connect()`
+成功，`sendall` 一条合法 `GET` 之后只收回 **7 字节二进制垃圾**。`--noproxy '*'` 与
+`env | grep -i proxy` 都为空，所以**不是代理变量**。而同一 shell 里访问外网正常
+（`curl https://api.github.com/zen` → 200）。实测于 2026-12-04 对 life-journal（9527）。
+
+**为什么会误判**：`000` 读起来像"连不上 / 服务没起"，于是会去重启一个健康的生产服务——那才是真事故。
+
+**判据（核本地服务的三处，都不用 HTTP）**：
+1. 进程：`ps -o pid,lstart,etime,command -p <pid>` 的启动时刻与你要核的重启时刻对得上；
+2. 端口：`lsof -nP -iTCP:<port> -sTCP:LISTEN`；
+3. 数据：直接读它写的库（`psql -d <db> -tAc "…"`）或它自己的日志。
+需要读 HTTP 响应体时用 `future-browser`（真浏览器在沙箱外），不要用本 shell 的 curl。
+
+**顺带**：`python3 - <<'EOF' … EOF` 这个 heredoc 形态在本 shell 里会**静默无输出、rc=1**；
+把同样的脚本写到 `/tmp/x.py` 再 `python3 /tmp/x.py` 就正常。要跑多行脚本，**先落文件**。
