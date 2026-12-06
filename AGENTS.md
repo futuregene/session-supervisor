@@ -221,6 +221,10 @@ mt=$(git rev-parse origin/main^{tree})
    **执行步骤是发消息/开新会话的，先做再写**：`reports/decisions/` 与 `journal/` 都不进唤醒卡
    （卡只渲染 `deferred-sends` 与未关闭的派工），所以写"下一轮唤醒派给 X"等于不派；
    发不出去（对方在跑、等验收）就落 `state/deferred-sends.jsonl`，下一轮卡会重提。
+   **"send.py 已投递"也必须被证据支持**：写这句话的当刻 `state/sent.jsonl` 没有对应行、
+   `logs/send-*.log` 没有对应文件，它就是"我打算发"，不是"已发"——下一个读者（复盘、简报、
+   下一次唤醒）只会相信记录，不会相信记忆。实测：唤醒卡写"send.py 已投递（note：三答）"，
+   而 `sent.jsonl` 当日无此行、`logs/` 无此文件，decisions 引用的编号也不存在。
 
    **这条管的是所有承诺，不只是发送**："待核实：…"、"next：读 X"、"属代码修复 → 工单"、
    "下一轮修这条"同样没有读者——`prompts/turn.md` 只读事件卡，`journal/` 与 `reports/`
