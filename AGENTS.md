@@ -115,13 +115,18 @@
 > 现算跑脚本（在仓库根；`--check` 有需要动作的条目时退出码 1，可接定时任务）：
 
 ```sh
-python3 bin/needs_due.py            # EXPIRED / ACTION-NO-DATE / SUMMARY 三段
-python3 bin/needs_due.py --check    # 只问"有没有要动的"
+python3 bin/needs_due.py            # EXPIRED / ACTION-NO-DATE / DUPLICATE-NUMBER / SUMMARY 四段
+python3 bin/needs_due.py --check    # 只问"有没有要动的"（撞号也算要动）
 ```
 
 > 判据的口径（脚本里写死了，别在不同地方各写一份）：`~~…~~` 里的字不算；正文含"结清"的条目跳过；
 > "沉默到期"带时刻按时刻比、只有日期算到当日 24:00；"你若/如果你/直到/等你"是**用户触发**的条件动作、
 > "当…时"是事件触发，都不需要定时器，不计入 ACTION-NO-DATE。
+>
+> **上面那句 `grep -c` 是规则，`DUPLICATE-NUMBER` 是它的闸**：规则要求"追加前同号必须为 0"，
+> 但没有任何东西在追加之后复核它，于是规则烂掉时没人知道（实测撞过号，其中一份是**只有标题、
+> 没有正文**的空块，而 `analyse()` 因为空块没有默认行根本看不见它 ⇒ 计数器的"没事可做"是假绿）。
+> **能变成检查的规矩就不要靠人记得**——所以撞号进 `--check`。
 
 
 > **EXPIRED 与 ACTION-NO-DATE 都空**才是"没有要动的"；EXPIRED 打印几行就结清几行，一行都结清不了就先结清 3 行并在 journal

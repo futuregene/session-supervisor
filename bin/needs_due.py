@@ -16,6 +16,9 @@ NO-DEFAULT（2026-11-24 实读 36 条）：
 - `EXPIRED`         ——有日期、已经过点，**必须本轮结清或改期**。
   带时刻的按时刻比；只有日期的算到当日 24:00（只比日期会把当天 08:30 到期的读成没到期）。
 - `ACTION-NO-DATE`  ——默认行里有「我 + 动作词」却找不到日期：**要么补日期，要么改成"不动"**。
+- `DUPLICATE-NUMBER`——同一个 `### <n>.` 出现两次。编号是别的记录引用它时的锚
+  （"用户回 §n"），撞号就让那次引用无法判断指的是哪一条；**空块**（只有标题、没有正文）
+  是最坏的一种，因为 `analyse()` 根本看不见它（没有默认行），计数器会永远报"没事可做"。
 - `SUMMARY`         ——不动型 / 无默认行各多少条，只作背景，不要求动作。
 
 结清的排除是机械的：`~~…~~` 里的文字不算；含「结清」**声明**的条目按声明上的日期判——
@@ -54,11 +57,36 @@ def strip_struck(text):
     return re.sub(r"~~.*?~~", "", text, flags=re.S)
 
 
+NUM = re.compile(r"(\d+)\.")
+
+
 def blocks(path):
     raw = open(path, encoding="utf-8").read()
     for chunk in re.split(r"(?m)^### ", raw)[1:]:
         title = chunk.split("\n", 1)[0].strip()
         yield title, strip_struck(chunk)
+
+
+def duplicate_titles(path):
+    """`{编号: 次数}` for every `### <n>.` that appears more than once.
+
+    Why this is a check and not a rule: the number is the anchor other records cite
+    ("用户回 §n"), so two entries sharing one number make that citation ambiguous —
+    the reader cannot tell which one the user meant. Measured 2026-12-08: `§274`
+    existed twice (one of them an empty block with no body at all) and `§259`/`§260`
+    each twice, so the count from `grep -c` on the heading prefix was the evidence,
+    not a guess.
+
+    An *empty* block is the worst case: it looks like a settled entry while holding
+    nothing, and `analyse()` never sees it because it has no default line — so the
+    counters alone would have reported "nothing to do" forever.
+    """
+    counts = {}
+    for title, _body in blocks(path):
+        m = NUM.match(title)
+        key = m.group(1) if m else title
+        counts[key] = counts.get(key, 0) + 1
+    return {k: v for k, v in counts.items() if v > 1}
 
 
 def due_of(text):
@@ -155,7 +183,7 @@ def analyse(path, now):
     return expired, action_no_date, inert, no_default
 
 
-def report(res):
+def report(res, path=None):
     expired, action_no_date, inert, no_default = res
     for title, due in expired:
         print(f"EXPIRED  {due:%Y-%m-%d %H:%M}  {title[:70]}")
@@ -163,6 +191,12 @@ def report(res):
         print(f"ACTION-NO-DATE  {title[:70]}")
     print(f"SUMMARY  expired={len(expired)} action-no-date={len(action_no_date)} "
           f"inert={len(inert)} no-default={len(no_default)}")
+    if path:
+        dupes = duplicate_titles(path)
+        for key, n in sorted(dupes.items(), key=lambda kv: kv[0]):
+            print(f"DUPLICATE-NUMBER  §{key} ×{n}")
+        return dupes
+    return {}
 
 
 def selftest(tmpdir):
@@ -198,6 +232,24 @@ def selftest(tmpdir):
         ok = got == want
         print(f"{'ok  ' if ok else 'FAIL'}  expired={got} want={want}  {name}")
         bad += 0 if ok else 1
+
+    # The duplicate-number guard: it must go red on a shared number and stay green on
+    # a unique one. A checker that only ever says "no duplicates" is the same shape as
+    # the empty-input false green above — so the bad input is part of the test, not a
+    # separate claim.
+    dup_cases = [
+        ("同号两份（含一个空块）→ 要报", "### 1. 甲\n\n- 正文\n\n### 1. 乙\n\n", {"1": 2}),
+        ("唯一号 → 不报", "### 1. 甲\n\n- 正文\n\n### 2. 乙\n\n- 正文\n", {}),
+        ("无编号的标题不参与（按标题去重）", "### 甲\n\n- 正文\n\n### 乙\n\n- 正文\n", {}),
+    ]
+    for i, (name, text, want) in enumerate(dup_cases):
+        p = os.path.join(tmpdir, f"selftest-dup-{i}.md")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        got = duplicate_titles(p)
+        ok = got == want
+        print(f"{'ok  ' if ok else 'FAIL'}  dupes={got} want={want}  {name}")
+        bad += 0 if ok else 1
     return 1 if bad else 0
 
 
@@ -211,10 +263,10 @@ def main(argv):
     path = args[0] if args else "reports/needs-you.md"
     res = analyse(path, datetime.datetime.now())
     expired, action_no_date = res[0], res[1]
-    report(res)
+    dupes = report(res, path)
 
     if check:
-        return 1 if (expired or action_no_date) else 0
+        return 1 if (expired or action_no_date or dupes) else 0
     return 0
 
 
