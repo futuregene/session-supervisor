@@ -171,6 +171,12 @@ def ack(ids, pending_path=PENDING, handled_path=HANDLED, all_rows=False, now_ms=
 
     Paths are arguments, not module constants, so a caller that owns a different
     inbox (a selftest with a temp dir) does not ack the live one.
+
+    A retired `task_review` also clears the *pending* review flag on that task
+    (`taskruns.clear_pending_review`), which is not the same as reviewing it: the
+    runs behind the event are still unreviewed, and leaving the flag set made the
+    next poll offer the same review again (measured 2026-12-09: `每日日记摘要` was
+    reviewed at 00:22 and acked, and the card showed the identical event at 01:26).
     """
     ids = set(ids or ())
     now = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -190,7 +196,63 @@ def ack(ids, pending_path=PENDING, handled_path=HANDLED, all_rows=False, now_ms=
         with open(handled_path, "a", encoding="utf-8") as fh:
             for e in moved:
                 fh.write(json.dumps(e, ensure_ascii=False) + "\n")
+    _clear_reviewed_pending(moved)
     return moved, kept
+
+
+TASKRUNS_MOD = None
+
+
+def taskruns_module():
+    """The task ledger module, resolved once per process.
+
+    A plain `import taskruns` is *not* the same module a caller's test patches:
+    `importlib.util.spec_from_file_location` hands back its own object, so
+    `clear_pending_review` would write the live file while a selftest watched a temp
+    one — the flag would stay set and the review would come back. Resolving through
+    `sys.modules` first (and falling back to an import) keeps one module per process.
+    """
+    global TASKRUNS_MOD
+    if TASKRUNS_MOD is not None:
+        return TASKRUNS_MOD
+    mod = sys.modules.get("taskruns")
+    if mod is None:
+        try:
+            import taskruns as mod  # noqa: PLC0415 — bin/ is on sys.path (store import)
+        except Exception:  # noqa: BLE001 — a missing ledger must not lose the ack
+            return None
+    TASKRUNS_MOD = mod
+    return mod
+
+
+def set_taskruns_module(mod):
+    """Point the ack path at a given ledger module (selftests; None = auto)."""
+    global TASKRUNS_MOD
+    TASKRUNS_MOD = mod
+    return mod
+
+
+def _clear_reviewed_pending(moved):
+    """`task_review` events just retired: drop their pending-review flag.
+
+    Best-effort and never fatal — an ack that cannot reach the task ledger must
+    still retire the event, because the event leaving the card is the part the
+    reader sees. Returns nothing; the caller has already written both files.
+    """
+    taskruns = taskruns_module()
+    if taskruns is None:
+        return
+    for e in moved or []:
+        if e.get("kind") != "task_review":
+            continue
+        tid = ((e.get("detail") or {}).get("task_id")
+               or (e.get("detail") or {}).get("taskId"))
+        if not tid:
+            continue
+        try:
+            taskruns.clear_pending_review(tid, now_ms=e.get("handledAtMs"))
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def cmd_ack(rest, pending_path=PENDING, handled_path=HANDLED, all_rows=False,

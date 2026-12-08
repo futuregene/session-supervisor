@@ -166,6 +166,51 @@ check("and both are recorded in handled.jsonl",
 check("it does not claim a success it did not have", "acked 2" in out.getvalue(), True)
 shutil.rmtree(d, ignore_errors=True)
 
+print("acking a task_review retires the review without pretending it was done")
+# 2026-12-09: `每日日记摘要` was reviewed at 00:22 and its event acked, and the card
+# showed the *identical* event again at 01:26. The ack retired the event but left
+# `reviewPending` set, and `collect()`'s guard only suppresses while that flag is
+# set — so an acked review came back as news. An ack must clear the flag and must
+# NOT touch the counter: the runs behind it are still unreviewed.
+d = tempfile.mkdtemp(prefix="selftest-inbox-review-")
+p = os.path.join(d, "pending.jsonl")
+h = os.path.join(d, "handled.jsonl")
+review = dict(ev("r1", "task_review", "", 1000, prio="medium"),
+              detail={"task_id": "tsk_demo", "taskName": "演示任务"})
+with open(p, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(review) + "\n")
+taskruns = load("taskruns")
+inbox.set_taskruns_module(taskruns)
+tr = os.path.join(d, "taskruns.json")
+with open(tr, "w", encoding="utf-8") as fh:
+    json.dump({"tasks": {"tsk_demo": {"name": "演示任务", "seenRunIds": ["g1"],
+                                      "runsSinceReview": 1, "lastReviewMs": 500,
+                                      "reviewPending": True, "reviewEmittedRuns": 1,
+                                      "failureStreak": 0}}}, fh)
+_saved = (taskruns.STATE_PATH, inbox.TASKRUNS_MOD)
+taskruns.STATE_PATH = tr
+try:
+    moved, kept = inbox.ack({"r1"}, pending_path=p, handled_path=h, now_ms=2000)
+finally:
+    taskruns.STATE_PATH, inbox.TASKRUNS_MOD = _saved
+rec = json.load(open(tr, encoding="utf-8"))["tasks"]["tsk_demo"]
+check("the event is retired", [e["id"] for e in moved], ["r1"])
+check("and nothing is left pending", kept, [])
+check("the pending-review flag is cleared", rec["reviewPending"], False)
+check("but the runs stay unreviewed", rec["runsSinceReview"], 1)
+check("and the review stamp is not moved", rec["lastReviewMs"], 500)
+# A task_review with no task id must not break the ack.
+d2 = tempfile.mkdtemp(prefix="selftest-inbox-review-noid-")
+p2 = os.path.join(d2, "pending.jsonl")
+h2 = os.path.join(d2, "handled.jsonl")
+with open(p2, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(dict(ev("r2", "task_review", "", 1000), detail={})) + "\n")
+inbox.ack({"r2"}, pending_path=p2, handled_path=h2, now_ms=3000)
+check("a task_review without a task id still retires",
+      [json.loads(ln)["id"] for ln in open(p2, encoding="utf-8") if ln.strip()], [])
+shutil.rmtree(d, ignore_errors=True)
+shutil.rmtree(d2, ignore_errors=True)
+
 print()
 if FAILED:
     print(f"FAILED ({len(FAILED)}):")

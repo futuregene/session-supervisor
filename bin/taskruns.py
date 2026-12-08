@@ -657,6 +657,32 @@ def resolve_task(tasks, ref):
     return None, []
 
 
+def clear_pending_review(task_id, state=None, now_ms=None):
+    """Retire a *pending* review without claiming one was done.
+
+    `mark_reviewed` is for the reviewer: it resets the counter and stamps
+    `lastReviewMs`, i.e. "these runs have been looked at". The inbox has a second
+    caller that must not say that — `inbox.py ack` retires an event the supervisor
+    read and concluded needs nothing, and the runs behind it are still unreviewed.
+    When that ack left `reviewPending` alone, the next poll re-emitted the same
+    review (measured 2026-12-09 01:26: `每日日记摘要` had been reviewed at 00:22 and
+    acked, and the card showed the same event again an hour later, because the flag
+    still read "owed" and the guard on `collect()` only suppresses while it is set).
+
+    So the two outcomes have to be spelled differently: a review clears the counter,
+    an ack only clears the flag. This is the second one.
+    """
+    st = state if state is not None else load_json(STATE_PATH, {})
+    rec = (st.setdefault("tasks", {})).get(task_id) or {}
+    changed = bool(rec.get("reviewPending"))
+    if changed:
+        rec["reviewPending"] = False
+        rec["reviewEmittedRuns"] = 0
+    if state is None:
+        save_json(STATE_PATH, st)
+    return changed
+
+
 def mark_reviewed(task_id, state=None, now_ms=None):
     st = state if state is not None else load_json(STATE_PATH, {})
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
