@@ -444,8 +444,12 @@ def main() -> int:
 
     # 9. digest: one file to read instead of N runs, with the repetition analysis
     import json as _json
+    # 8d leaves `mod.future` returning `{"action": "command"}` for a task whose id is
+    # not `tsk_demo`; the digest of a *prompt* task must not inherit that stub, or
+    # every later section of this test reads the command-task branch by accident.
     mod.future = lambda _cfg, _args, timeout=30: (
-        0, _json.dumps({"task": dict(T, prompt="x" * 100, promptVersion=7)}), "")
+        0, _json.dumps({"task": dict(T, action="prompt", prompt="x" * 100,
+                                     promptVersion=7)}), "")
     mod.fetch_runs = lambda _cfg, _tid, limit=20: [
         run("d1", text="本轮结论：A 已完成\n仍不确定：X 这条链路在真机上没有验证过\n跳过: fix/foo 分支有未落地内容"),
         run("d2", text="本轮结论：A 已完成\n仍不确定：X 这条链路在真机上没有验证过\n跳过: fix/foo 分支有未落地内容"),
@@ -456,6 +460,52 @@ def main() -> int:
     check("digest states the prompt version and size", "v7" in body and "100 字符" in body)
     check("digest counts the repeated uncertain line", "仍不确定" in body and "×3" in body)
     check("digest ends with the three review questions", "复盘要回答的三件事" in body)
+
+    # 9b. a **command** task's digest must not carry the prompt-task sections. Its
+    # ledger row is the command plus `exit N · Tt`, so the 「版本」 column is always
+    # `vNone`, 「每轮都出现的行」 is the command echoed back N times, 「各轮自述」 is
+    # N copies of one line, and the closing question 「要不要改提示词」 has no object.
+    # Measured: the `mesh-deliver` review (every 60s, action `command`) handed out a
+    # 200-line digest in which every section said "the same green round".
+    CMD2 = {"id": "tsk_cmd2", "name": "投递", "enabled": True, "trigger": "every 60s",
+            "sessionRetention": "keep",
+            "action": "command",
+            "command": "HOME='<home>' agent-mesh deliver --wait 55 --cooldown 5"}
+    mod.fetch_tasks = lambda _cfg: ([CMD2], "")
+    mod.future = lambda _cfg, _args, timeout=30: (
+        0, _json.dumps({"task": CMD2}), "")
+    mod.fetch_runs = lambda _cfg, _tid, limit=20: [
+        run("m1", text="$ agent-mesh deliver --wait 55 --cooldown 5\nexit 0 · 54.3s"),
+        run("m2", text="$ agent-mesh deliver --wait 55 --cooldown 5\nexit 0 · 54.2s"),
+        run("m3", text="$ agent-mesh deliver --wait 55 --cooldown 5\nexit 0 · 54.1s")]
+    path2 = mod.digest("tsk_cmd2", {"task_review_every_runs": 3}, runs_n=3)
+    body2 = pathlib.Path(path2).read_text(encoding="utf-8")
+    check("a command digest says it has no prompt to rewrite",
+          "命令任务" in body2 and "没有提示词可改" in body2, body2[:120])
+    check("a command digest still prints the command under review",
+          "agent-mesh deliver" in body2, body2[:200])
+    check("a command digest drops the always-vNone 版本 column",
+          "| 版本 |" not in body2 and "| started | status | 用时 |" in body2,
+          [ln for ln in body2.splitlines() if ln.startswith("| #")][:2])
+    check("a command digest drops the repeated-line section (it is the command)",
+          "每轮都出现的行" not in body2, body2[:300])
+    check("a command digest prints one round, not N copies",
+          body2.count("exit 0 · 54.") == 1
+          and "其余 2 轮逐字相同" in body2,
+          body2.count("exit 0 · 54."))
+    check("a command digest asks the two questions it can answer",
+          "复盘要回答的两件事" in body2 and "exit 0" in body2
+          and "复盘要回答的三件事" not in body2, body2[-400:])
+    # …and a *changed* round must still surface: the anomaly section is the place.
+    mod.fetch_runs = lambda _cfg, _tid, limit=20: [
+        run("m1", text="$ agent-mesh deliver --wait 55 --cooldown 5\nexit 0 · 54.3s"),
+        run("m2", "failed", "Connection refused", err="Connection refused"),
+        run("m3", text="$ agent-mesh deliver --wait 55 --cooldown 5\nexit 0 · 54.1s")]
+    path3 = mod.digest("tsk_cmd2", {"task_review_every_runs": 3}, runs_n=3)
+    body3 = pathlib.Path(path3).read_text(encoding="utf-8")
+    check("a changed round in a command digest still shows in 异常",
+          "## 异常" in body3 and "Connection refused" in body3, body3[:400])
+    mod.fetch_tasks = _fetch_tasks_before
     rep = mod.repeated_lines(["alpha beta gamma delta\none two three four five",
                               "alpha beta gamma delta\nsix seven eight nine ten",
                               "alpha beta gamma delta\n" + "x" * 30])
@@ -554,7 +604,8 @@ def main() -> int:
     # were 24h old (the runs already reviewed), and every staleness prompt read
     # "已有 1 次运行未复盘" — a wording that looks like a broken counter.
     mod.future = lambda _cfg, _args, timeout=30: (
-        0, _json.dumps({"task": dict(T, prompt="x" * 100, promptVersion=9)}), "")
+        0, _json.dumps({"task": dict(T, action="prompt", prompt="x" * 100,
+                                     promptVersion=9)}), "")
     st7 = {}
     led7 = [run("e1")]
     mod.fetch_runs = lambda _cfg, _tid, limit=20: list(reversed(led7))

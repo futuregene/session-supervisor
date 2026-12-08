@@ -726,13 +726,51 @@ def digest(task_ref, cfg=None, runs_n=None, out=None, do_print=False,
             prompt, pver = t.get("prompt") or "", t.get("promptVersion")
         except Exception:  # noqa: BLE001
             pass
+    # A **command** task has no prompt to rewrite, and its ledger row is the command
+    # plus `exit N · Tt` — the same line every round. So three sections of this digest
+    # are noise for it and signal for a prompt task: the run table's 「版本」 column is
+    # always `vNone` (`promptVersion` is a prompt-task field), 「每轮都出现的行」 is just
+    # the command echoed back, and 「各轮自述」 repeats that line N times. Measured: the
+    # `mesh-deliver` review (`every 60s`, action `command`) handed out a 200-line digest
+    # whose every section said "the same green round", and the review question it ends
+    # with — 「要不要改提示词」 — has no object at all.
+    #
+    # So: keep the run table (status/duration are the only real content for a command
+    # task), drop the version column, drop the repeated-line section (the command is
+    # already printed above it), and replace the three questions with the two a command
+    # task can actually answer. The command text itself still prints — it is the thing
+    # under review.
+    # Ask `task show` **first**: `collect` hands this function a task row taken from
+    # `task list`, and that row carries neither `action` nor `command` (measured —
+    # its keys are id/name/enabled/trigger/nextDueAt/queued/…). Branching on the row
+    # is therefore always False, which is the same mistake PR #554 made for the review
+    # priority. Only fall back to the row's own fields when the CLI cannot be reached,
+    # so an unreadable answer degrades to the old behaviour instead of crashing.
+    cmd_task, command = False, ""
+    rc_cmd, out_cmd, _ = future(cfg, ["task", "show", tid, "--json"])
+    if rc_cmd == 0:
+        try:
+            t = json.loads(out_cmd)
+            t = t.get("task", t) if isinstance(t, dict) else t
+            if isinstance(t, dict):
+                cmd_task = (t.get("action") or "command") == "command"
+                command = t.get("command") or ""
+        except Exception:  # noqa: BLE001
+            cmd_task = is_command_task(cfg, task)
+            command = (task.get("command") or "") if cmd_task else ""
+    else:
+        cmd_task = is_command_task(cfg, task)
+        command = (task.get("command") or "") if cmd_task else ""
     bodies = [run_text(r) for r in runs]
     L = []
     L.append(f"# 定时任务复盘 · {task.get('name')} ({tid})")
     L.append("")
     L.append(f"- trigger `{task.get('trigger')}` · enabled {task.get('enabled')} · "
              f"session retention `{task.get('sessionRetention')}`")
-    L.append(f"- prompt: v{pver} · {len(prompt)} 字符")
+    if cmd_task:
+        L.append(f"- **命令任务**（没有提示词可改）· `{command[:200]}`")
+    else:
+        L.append(f"- prompt: v{pver} · {len(prompt)} 字符")
     L.append(f"- 台账：本文件覆盖最近 {len(runs)} 次运行；自上次复盘以来 {rec.get('runsSinceReview', '?')} 次"
              f"（上次复盘 {time.strftime('%F %H:%M', time.localtime(int(rec.get('lastReviewMs') or 0) / 1000)) if rec.get('lastReviewMs') else '从未'}）")
     L.append("")
@@ -741,13 +779,24 @@ def digest(task_ref, cfg=None, runs_n=None, out=None, do_print=False,
     L.append("")
     L.append("## 运行（新→旧）")
     L.append("")
-    L.append("| # | started | status | 版本 | 用时 | 输出字数 |")
-    L.append("|---|---|---|---|---|---|")
-    for i, r in enumerate(runs, 1):
-        st_ms, fi_ms = r.get("startedAt") or 0, r.get("finishedAt") or 0
-        dur = f"{(fi_ms - st_ms) / 1000:.0f}s" if st_ms and fi_ms else "-"
-        L.append(f"| {i} | {time.strftime('%m-%d %H:%M', time.localtime(st_ms / 1000)) if st_ms else '-'} "
-                 f"| {(r.get('status') or ''):} | v{r.get('promptVersion')} | {dur} | {len(run_text(r))} |")
+    if cmd_task:
+        # No 「版本」 column: `promptVersion` is a prompt-task field, so every row
+        # would read `vNone` — a column that is always the same value is not data.
+        L.append("| # | started | status | 用时 | 输出字数 |")
+        L.append("|---|---|---|---|---|")
+        for i, r in enumerate(runs, 1):
+            st_ms, fi_ms = r.get("startedAt") or 0, r.get("finishedAt") or 0
+            dur = f"{(fi_ms - st_ms) / 1000:.0f}s" if st_ms and fi_ms else "-"
+            L.append(f"| {i} | {time.strftime('%m-%d %H:%M', time.localtime(st_ms / 1000)) if st_ms else '-'} "
+                     f"| {(r.get('status') or ''):} | {dur} | {len(run_text(r))} |")
+    else:
+        L.append("| # | started | status | 版本 | 用时 | 输出字数 |")
+        L.append("|---|---|---|---|---|---|")
+        for i, r in enumerate(runs, 1):
+            st_ms, fi_ms = r.get("startedAt") or 0, r.get("finishedAt") or 0
+            dur = f"{(fi_ms - st_ms) / 1000:.0f}s" if st_ms and fi_ms else "-"
+            L.append(f"| {i} | {time.strftime('%m-%d %H:%M', time.localtime(st_ms / 1000)) if st_ms else '-'} "
+                     f"| {(r.get('status') or ''):} | v{r.get('promptVersion')} | {dur} | {len(run_text(r))} |")
     L.append("")
     fails = [r for r in runs if (r.get("status") or "") in FAIL_STATUSES]
     empties = [r for r in runs if (r.get("status") or "") == "completed" and not run_text(r)]
@@ -761,7 +810,7 @@ def digest(task_ref, cfg=None, runs_n=None, out=None, do_print=False,
             L.append(f"- **空输出** {time.strftime('%m-%d %H:%M', time.localtime((r.get('startedAt') or 0) / 1000))}"
                      f" · 状态 completed、结果为空（静默空跑）")
         L.append("")
-    rep = repeated_lines(bodies)
+    rep = repeated_lines(bodies) if not cmd_task else []
     if rep:
         L.append("## 每轮都出现的行（→ 该进提示词，或该让它别再重复推导）")
         L.append("")
@@ -786,22 +835,46 @@ def digest(task_ref, cfg=None, runs_n=None, out=None, do_print=False,
         L.append("")
     L.append("## 各轮自述（截断）")
     L.append("")
-    for i, (r, body) in enumerate(zip(runs, bodies), 1):
-        L.append(f"### {i} · {(r.get('status') or '')} · v{r.get('promptVersion')}")
+    if cmd_task:
+        # The ledger row for a command task *is* the command plus `exit N · Tt`, so
+        # printing all N of them is N copies of one line. Print the first and say how
+        # many the rest are; a *changed* round still shows up in 「异常」 above.
+        first = runs[0] if runs else {}
+        L.append(f"### 1 · {(first.get('status') or '')} · v{first.get('promptVersion')}")
         L.append("")
-        if not body:
-            L.append("_（无输出）_")
-        else:
-            head, tail = body[:700], body[-500:]
-            L.append(head + ("\n…\n" + tail if len(body) > 1200 else ""))
+        L.append(bodies[0] if bodies else "_（无输出）_")
         L.append("")
-    L.append("## 复盘要回答的三件事")
-    L.append("")
-    L.append("1. **这次运行有没有白跑**：空输出、失败、或结论与上一轮完全相同？")
-    L.append("2. **重复出现的自述**：上面「每轮都出现的行」「反复不确定」里，哪些应当写进提示词、哪些应当删掉？")
-    L.append("3. **要不要改提示词**：要 → `future task show <id> --json | jq -r .prompt > /tmp/t.md`（先取库里当前版本，"
-             "绝不用本地旧副本）→ 改 → `future task edit <id> --prompt-file`；不要 → 也只记录结论。")
-    L.append("")
+        if len(bodies) > 1:
+            L.append(f"_其余 {len(bodies) - 1} 轮逐字相同（命令与退出码就是它的全部输出）；"
+                     "变过的那一轮在上面的「异常」段。_")
+            L.append("")
+    else:
+        for i, (r, body) in enumerate(zip(runs, bodies), 1):
+            L.append(f"### {i} · {(r.get('status') or '')} · v{r.get('promptVersion')}")
+            L.append("")
+            if not body:
+                L.append("_（无输出）_")
+            else:
+                head, tail = body[:700], body[-500:]
+                L.append(head + ("\n…\n" + tail if len(body) > 1200 else ""))
+            L.append("")
+    if cmd_task:
+        L.append("## 复盘要回答的两件事（命令任务没有提示词可改）")
+        L.append("")
+        L.append("1. **这条命令还在 exit 0 吗**：上面的运行表里有没有非 `completed`、耗时有没有变成常数以外的事？"
+                 "退出码非 0 就去查它依赖的服务，而不是改提示词。")
+        L.append("2. **它还需不需要每分钟跑**：一轮恒定耗时 × 触发频率就是它的成本；"
+                 "没有新消息的那些轮全是白跑（`--wait` 已经挡掉一部分，挡不掉的那部分是空转）。"
+                 "要改的是**触发间隔或 `--wait`**，不是提示词。")
+        L.append("")
+    else:
+        L.append("## 复盘要回答的三件事")
+        L.append("")
+        L.append("1. **这次运行有没有白跑**：空输出、失败、或结论与上一轮完全相同？")
+        L.append("2. **重复出现的自述**：上面「每轮都出现的行」「反复不确定」里，哪些应当写进提示词、哪些应当删掉？")
+        L.append("3. **要不要改提示词**：要 → `future task show <id> --json | jq -r .prompt > /tmp/t.md`（先取库里当前版本，"
+                 "绝不用本地旧副本）→ 改 → `future task edit <id> --prompt-file`；不要 → 也只记录结论。")
+        L.append("")
     L.append(f"收尾：`python3 bin/taskruns.py reviewed {tid}`，并把结论写进 "
              f"`reports/decisions/$(date +%F).md`（做了什么 / 依据 / 回退 = `future task prompt revert {tid}`）。")
     text = "\n".join(L) + "\n"
