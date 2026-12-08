@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # 本工作区的 life-mesh 收件箱。
 #
 # 为什么需要这层包装：收件箱的旗标是 --agent <agent id>——不是会话 id，也不是工作区路径。
