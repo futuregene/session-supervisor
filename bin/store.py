@@ -1219,14 +1219,45 @@ def write_health(conn, health):
 
 
 def write_events(conn, events):
-    """Append new pending events. An id already pending is not inserted twice."""
+    """Append new pending events. At most ONE pending row per id.
+
+    Deduping on "does this id have a pending row" is not enough, because a
+    `task_review` id is deterministic and **hour-granular**
+    (`task_review_event_id(task_id, runs_since, now_ms // 3600_000)`): the same id
+    legitimately comes back for a second review inside the same hour. Two things then
+    went wrong, measured on the live inbox on 2026-12-09:
+
+    * the second emission was inserted as a *second pending row* next to the first,
+      so the table could hold one id twice while pending;
+    * `mark_handled`'s `UPDATE … WHERE state='pending'` then retired whichever row it
+      hit, and its `row_json` equality fallback never matched a *different* act, so
+      the row left `pending.jsonl` while the database still called it pending — and
+      `export_to_files` rebuilds `pending.jsonl` from those rows. The acked event came
+      back onto the card an hour later (`每日日记摘要`, handled 01:42 / re-emitted
+      01:43), which read as "the ack did not take".
+
+    So the pending set is made unique by id: a newer emission **replaces** the older
+    pending row (its `row_json` carries the newer `detectedAtMs`, and the digest path
+    in the detail is regenerated per poll). Handled rows are history and stay — an id
+    may have many of them, which is what makes the ledger a log.
+    """
     added = 0
     with tx(conn):
         for ev in events or []:
-            exists = conn.execute(
-                "SELECT 1 FROM events WHERE id=? AND state='pending'",
-                (str(ev.get("id") or ""),)).fetchone()
-            if exists:
+            eid = str(ev.get("id") or "")
+            old = conn.execute(
+                "SELECT seq FROM events WHERE id=? AND state='pending' ORDER BY seq",
+                (eid,)).fetchall()
+            if old:
+                # Replace the first pending row in place and drop any others: one id,
+                # one pending row, and the newest payload wins.
+                conn.execute("UPDATE events SET emitted_ms=?, detail_json=?, row_json=? "
+                             "WHERE seq=?", (_int_or_none(ev.get("detectedAtMs")
+                                                         or ev.get("emittedAtMs")) or 0,
+                                             _dumps(event_summary(ev.get("detail"))),
+                                             _dumps(ev), old[0]["seq"]))
+                for row in old[1:]:
+                    conn.execute("DELETE FROM events WHERE seq=?", (row["seq"],))
                 continue
             _insert_event(conn, ev, state="pending")
             added += 1
@@ -1247,12 +1278,15 @@ def mark_handled(conn, rows):
         for rec in rows or []:
             payload = _dumps(rec)
             handled_at = _int_or_none(rec.get("handledAtMs")) or _now_ms()
+            # EVERY pending row with this id, not just the first: the id can repeat
+            # (see `write_events`), and leaving one behind is what resurrected an
+            # acked event on the card. `cur.rowcount` counts them all.
             cur = conn.execute("UPDATE events SET state='handled', handled_ms=?, handled_seq=?, "
                                "row_json=? WHERE id=? AND state='pending'",
                                (handled_at, next_seq, payload, str(rec.get("id") or "")))
             if cur.rowcount:
-                moved += 1
-                next_seq += 1
+                moved += cur.rowcount
+                next_seq += cur.rowcount
                 continue
             already = conn.execute(
                 "SELECT 1 FROM events WHERE id=? AND state='handled' AND row_json=?",

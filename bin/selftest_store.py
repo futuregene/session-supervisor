@@ -1200,6 +1200,92 @@ def unique_temp_names():
     print("ok    every writer gets its own temporary name")
 
 
+def duplicate_ids_do_not_resurrect():
+    """One id may have many *handled* rows but at most one *pending* row.
+
+    Why this is a correctness rule and not tidiness: a `task_review` id is
+    deterministic and hour-granular (`task_review_event_id(task_id, runs_since,
+    now_ms // 3600_000)`), so the same id legitimately returns for a second review
+    inside the same hour. `export_to_files` rebuilds `inbox/pending.jsonl` from
+    `state='pending'` rows, so a pending row that an ack forgot to retire **puts the
+    event back on the card**. Measured 2026-12-09 on the live inbox: `每日日记摘要`
+    was handled at 01:42 (seq 13559) and the scan re-emitted the same id at 01:43
+    (seq 13560, pending, empty `detail`) — the file inbox had retired it, the database
+    had not, and the card showed the identical review again.
+
+    The bad input is therefore a *replay*: emit, handle, emit the same id again, and
+    ask whether the second emission can leave a pending row behind.
+    """
+    db = os.path.join(tempfile.mkdtemp(prefix="dup-id-"), "dup.db")
+    conn = store.connect(db)
+    store.ensure_schema(conn)
+
+    def ev(at, summary):
+        return {"id": "evt_dup", "kind": "task_review", "priority": "medium",
+                "sessionId": "", "sessionName": "演示任务", "summary": summary,
+                "detail": {"task_id": "tsk_dup", "detectedAtMs": at},
+                "detectedAtMs": at}
+
+    def pending_ids():
+        return [r["id"] for r in conn.execute(
+            "SELECT id FROM events WHERE state='pending' ORDER BY seq")]
+
+    def pending_rows():
+        return conn.execute(
+            "SELECT COUNT(*) FROM events WHERE id='evt_dup' AND state='pending'").fetchone()[0]
+
+    def handled_rows():
+        return conn.execute(
+            "SELECT COUNT(*) FROM events WHERE id='evt_dup' AND state='handled'").fetchone()[0]
+
+    store.write_events(conn, [ev(1000, "第一次")])
+    store.mark_handled(conn, [dict(ev(1000, "第一次"), handledAtMs=1500)])
+    # Nothing may stay pending; the handled row is the log, so count it, not ids.
+    check("the first review is retired", pending_rows() == 0, f"pending={pending_rows()}")
+    check("and it is recorded as handled", handled_rows() == 1, f"handled={handled_rows()}")
+
+    # The same id, a second time, inside the same hour bucket.
+    store.write_events(conn, [ev(2000, "第二次")])
+    check("a re-emission of a handled id becomes pending again",
+          pending_ids() == ["evt_dup"], str(pending_ids()))
+    check("and it is exactly one pending row", pending_rows() == 1, f"pending={pending_rows()}")
+    newest = json.loads(conn.execute(
+        "SELECT row_json FROM events WHERE state='pending'").fetchone()[0])["detectedAtMs"]
+    check("the pending row carries the NEW emission", newest == 2000, f"detectedAtMs={newest}")
+    check("the handled row is history and was not overwritten", handled_rows() == 1,
+          f"handled={handled_rows()}")
+
+    # Two pending rows for one id must never coexist, even if a caller emits twice.
+    store.write_events(conn, [ev(3000, "第三次")])
+    check("a second emission replaces rather than joins", pending_rows() == 1,
+          f"pending={pending_rows()}")
+
+    store.mark_handled(conn, [dict(ev(3000, "第三次"), handledAtMs=3500)])
+    check("the ack retires every pending row for that id", pending_rows() == 0,
+          f"pending={pending_rows()}")
+    check("and the log keeps every review of that id", handled_rows() == 2, f"handled={handled_rows()}")
+
+    # The export path is what put it back on the card, so check it directly.
+    store.write_events(conn, [ev(4000, "第四次")])
+    store.mark_handled(conn, [dict(ev(4000, "第四次"), handledAtMs=4500)])
+    store.write_events(conn, [ev(5000, "第五次")])
+    out = os.path.join(os.path.dirname(db), "out")
+    os.makedirs(out, exist_ok=True)
+    p = store.paths(out)
+    os.makedirs(os.path.dirname(p["pending"]), exist_ok=True)
+    store.export_to_files(conn, out)
+    exported = [json.loads(ln) for ln in open(p["pending"], encoding="utf-8") if ln.strip()]
+    check("the export writes back exactly the live event",
+          [e["id"] for e in exported] == ["evt_dup"], str([e["id"] for e in exported]))
+    check("and not a second copy of it", len(exported) == 1, f"{len(exported)} rows")
+
+    # A different id is untouched: the invariant is per id, not global.
+    store.write_events(conn, [dict(ev(6000, "别的"), id="evt_other")])
+    check("another id keeps its own pending row",
+          sorted(pending_ids()) == ["evt_dup", "evt_other"], str(sorted(pending_ids())))
+    conn.close()
+
+
 def main(argv):
     quick = "--quick" in argv
     t0 = time.time()
@@ -1233,6 +1319,8 @@ def main(argv):
     approvals_ledger_end_to_end()
     print("== 11. dedupe against the recorded history")
     dedupe_matches_recorded_history()
+    print("== 12. a repeated id does not resurrect an acked event")
+    duplicate_ids_do_not_resurrect()
     print("== fixture round-trip (bin/store.py --selftest)")
     if store.selftest() != 0:
         FAILURES.append("fixture round-trip")
