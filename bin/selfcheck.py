@@ -114,6 +114,21 @@ def check_scan_selftest() -> tuple[bool, str]:
     return p.returncode == 0, (tail[-1] if tail else f"exit {p.returncode}")
 
 
+def check_scan_transient_selftest() -> tuple[bool, str]:
+    """The `failed_run` / `run_error` downgrader has to stay wired, or every failure wakes someone.
+
+    `scan.transient_failure()` is the only thing between a transport blip and a `high`
+    event that spends a whole wake on news the session already retried away. It carries
+    its own assertions (`bin/selftest_scan_transient.py`, both directions), but nothing
+    *ran* that file: it was not in `CHECKS` below, so the gate stayed green while the
+    judgement it pins was untested. Measured 2026-12-08 — the file existed and passed
+    by hand while `selfcheck.py` reported 41/0.
+    """
+    p = run([sys.executable, os.path.join(ROOT, "bin", "selftest_scan_transient.py")])
+    tail = (p.stdout or "").strip().splitlines()
+    return p.returncode == 0, (tail[-1] if tail else f"exit {p.returncode}")
+
+
 def check_scan_structure_selftest() -> tuple[bool, str]:
     """`scan.py`'s `main()` must still be one function, and watchd must notice when it isn't.
 
@@ -854,6 +869,36 @@ def upstream() -> str:
     return m.group(1) if m else r"(?!)"
 
 
+def check_unwired_selftests() -> tuple[bool, str]:
+    """Every `bin/selftest_*.py` must be reachable from a gate — otherwise it is a file.
+
+    `bin/selftest_scan_transient.py` passed by hand for weeks while nothing ran it: the
+    judgement it pins (`transient_failure`, the only thing that decides whether a failed
+    run is news or a retried blip) could regress to `high` on every network hiccup and
+    `selfcheck` would still say 0 failures. A check that never executes is the same shape
+    as the empty-artefact bug elsewhere in this repo — the validator sees an empty input
+    and reports "fine".
+
+    Reachable means the filename appears in `bin/selfcheck.py` (which CI runs) or in
+    `bin/dispatch.py` / `bin/trigger.py` (each wired via its own `--selftest`).
+    """
+    gate_files = ["bin/selfcheck.py", "bin/dispatch.py", "bin/trigger.py"]
+    gate_src = ""
+    for rel in gate_files:
+        path = os.path.join(ROOT, rel)
+        if os.path.isfile(path):
+            gate_src += open(path, encoding="utf-8").read()
+    bin_dir = os.path.join(ROOT, "bin")
+    unwired = []
+    for name in sorted(os.listdir(bin_dir)):
+        if not (name.startswith("selftest_") and name.endswith(".py")):
+            continue
+        if name not in gate_src:
+            unwired.append(name)
+    return (not unwired), ("; ".join(unwired[:5]) if unwired
+                           else f"all {len([n for n in os.listdir(bin_dir) if n.startswith('selftest_')])} selftests are run by a gate")
+
+
 def check_docs_are_framework_only() -> tuple[bool, str]:
     """`AGENTS.md` and `docs/` describe the framework, not this deployment.
 
@@ -994,6 +1039,7 @@ CHECKS = [
     ("send guard invocation", check_send_guard_invocation),
     ("relay format", check_relay_format),
     ("scan selftest", check_scan_selftest),
+    ("scan transient selftest", check_scan_transient_selftest),
     ("scan structure selftest", check_scan_structure_selftest),
     ("blind stall selftest", check_blind_selftest),
     ("decide selftest", check_decide_selftest),
@@ -1023,6 +1069,7 @@ CHECKS = [
     ("toolchain not hardcoded", check_toolchain_not_hardcoded),
     ("docs are framework-only", check_docs_are_framework_only),
     ("event logs parse", check_event_logs),
+    ("selftests wired to a gate", check_unwired_selftests),
     ("doc links resolve", check_doc_links),
 ]
 
